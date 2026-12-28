@@ -466,15 +466,6 @@ void VoxPaintEditor::buildInspectorSlots(int eff, const EffectParams& p) {
             pushKnob(3, "Halo",    p.knob4);
             pushKnob(4, "Level",   p.level);
             break;
-        case kVocoder:
-            pushDrop(0, "Chord",   kVocoderChords[std::clamp(p.dropA, 0, 3)].label,  4, std::clamp(p.dropA, 0, 3));
-            pushDrop(1, "Voice",   kVocoderTones[std::clamp(p.dropB, 0, 4)].label,   5, std::clamp(p.dropB, 0, 4));
-            pushKnob(0, "Blend",   p.knob1);
-            pushKnob(1, "Bright",  p.knob2);
-            pushKnob(2, "Width",   p.knob3);
-            pushKnob(3, "Space",   p.knob4);
-            pushKnob(4, "Level",   p.level);
-            break;
         case kShimmer:
             pushDrop(0, "Octave",  kShimmerModes[std::clamp(p.dropA, 0, 3)].label,   4, std::clamp(p.dropA, 0, 3));
             pushKnob(0, "Decay",   p.knob1);
@@ -910,17 +901,6 @@ void VoxPaintEditor::drawEffectIcon(juce::Graphics& g, int eff, float cx, float 
                            cx + std::cos(a) * s * 0.68f, cy + std::sin(a) * s * 0.68f, 1.5f);
             }
             g.fillEllipse(cx - s * 0.22f, cy - s * 0.22f, s * 0.44f, s * 0.44f);
-            break;
-        }
-        case kVocoder: {
-            const float xs[5] = { -0.58f, -0.29f, 0.0f, 0.29f, 0.58f };
-            const float hs[5] = { 0.34f, 0.70f, 0.48f, 0.74f, 0.34f };
-            for (int k = 0; k < 5; ++k) {
-                float bx = cx + s * xs[k];
-                float bh = s * hs[k];
-                g.fillRoundedRectangle(bx - 1.3f, cy - bh, 2.6f, bh * 2.0f, 1.1f);
-            }
-            g.drawRoundedRectangle(cx - s * 0.80f, cy - s * 0.58f, s * 1.60f, s * 1.16f, 2.5f, 1.3f);
             break;
         }
         case kShimmer: {
@@ -1441,15 +1421,6 @@ void VoxPaintEditor::drawPaintedMotionFX(juce::Graphics& g, const PaintRegion& r
                 g.setColour(cSoft); g.drawLine(px - 3.5f, py, px + 3.5f, py, 1.3f);
                 g.drawLine(px, py - 3.5f, px, py + 3.5f, 1.3f);
                 g.setColour(cSpec); g.fillEllipse(px - 1.6f, py - 1.6f, 3.2f, 3.2f);
-            }
-            break;
-        case kVocoder:
-            for (int k = 0; k < 6; ++k) {
-                float px = x0 + ((static_cast<float>(k) + 0.5f) / 6.0f) * span;
-                float lvl = 0.22f + 0.46f * std::abs(std::sin(t * 5.8f + k * 1.15f));
-                float bh = maxAmp * lvl;
-                g.setColour(cSoft); g.fillRoundedRectangle(px - 3.0f, midY - bh, 6.0f, bh * 2.0f, 2.5f);
-                g.setColour(cOrb);  g.fillRoundedRectangle(px - 1.5f, midY - bh * 0.72f, 3.0f, bh * 1.44f, 1.5f);
             }
             break;
         case kShimmer:
@@ -2605,7 +2576,7 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
             "Chain: Trap Lead Vox",
             "Chain: Hyperpop Glitch",
             "Chain: Dark R&B Throw",
-            "Chain: Cyber Vocoder",
+            "Chain: Cyber Talk Warp",
             "Chain: Arena Anthemic",
             "Studio Intro + End Throw",
             "Radio Start -> Wide Drop",
@@ -2698,7 +2669,7 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
         }
         return;
     } else if (kind == PopupKind::SwapEffect) {
-        popupTitle = "SWAP REGION TO EFFECT (25 FX)";
+        popupTitle = "SWAP REGION TO EFFECT (24 FX)";
         const int cols = 5;
         const int rows = (kNumEffects + cols - 1) / cols;
         float colW = 94.0f, itemH = 22.0f;
@@ -2745,8 +2716,6 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
         else if (eff == kGlitch && targetSlot == 0)   { popupTitle = "PATTERN"; for (const auto& d : kGlitchPatterns) labels.emplace_back(d.label); }
         else if (eff == kGlitch && targetSlot == 1)   { popupTitle = "RATE";    for (const auto& d : kGlitchRates)    labels.emplace_back(d.label); }
         else if (eff == kAirDeEss && targetSlot == 0) { popupTitle = "TONE";    for (const auto& d : kAirModes)       labels.emplace_back(d.label); }
-        else if (eff == kVocoder && targetSlot == 0)  { popupTitle = "CHORD";   for (const auto& d : kVocoderChords)  labels.emplace_back(d.label); }
-        else if (eff == kVocoder && targetSlot == 1)  { popupTitle = "VOICE";   for (const auto& d : kVocoderTones)   labels.emplace_back(d.label); }
         else if (eff == kShimmer && targetSlot == 0)  { popupTitle = "OCTAVE";  for (const auto& d : kShimmerModes)   labels.emplace_back(d.label); }
         else if (eff == kJetSweep && targetSlot == 0) { popupTitle = "MODE";    for (const auto& d : kJetModes)       labels.emplace_back(d.label); }
         else if (eff == kJetSweep && targetSlot == 1) { popupTitle = "RATE";    for (const auto& d : kJetRates)       labels.emplace_back(d.label); }

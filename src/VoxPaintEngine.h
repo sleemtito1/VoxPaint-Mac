@@ -45,7 +45,7 @@ public:
     bool owns_lock() const { return g.owns_lock(); }
 };
 
-constexpr int kNumEffects = 25;
+constexpr int kNumEffects = 24;
 constexpr double kMaxCaptureSeconds = 180.0;
 constexpr double kPi = 3.14159265358979323846;
 
@@ -71,10 +71,9 @@ enum EffectId : int {
     kSlapback = 18,
     kGlitch = 19,
     kAirDeEss = 20,
-    kVocoder = 21,
-    kShimmer = 22,
-    kJetSweep = 23,
-    kSubDrop = 24
+    kShimmer = 21,
+    kJetSweep = 22,
+    kSubDrop = 23
 };
 
 // Category Filter IDs: 1 = Space/Delay, 2 = Pitch/Choir, 3 = Time/Rhythm, 4 = Mod/Texture
@@ -100,10 +99,9 @@ inline const int kEffectCategory[kNumEffects] = {
     1, // 18 Slapback
     3, // 19 Glitch
     4, // 20 AirGlow
-    2, // 21 Vocoder
-    1, // 22 Shimmer
-    4, // 23 JetSweep
-    2  // 24 SubDrop
+    1, // 21 Shimmer
+    4, // 22 JetSweep
+    2  // 23 SubDrop
 };
 
 inline const char* kFilterNames[6] = { "ALL", "FAV", "SPACE", "PITCH", "TIME", "MOD+" };
@@ -136,7 +134,6 @@ inline const EffectMeta kEffectMeta[kNumEffects] = {
     { "Slapback",   "vintage tight stereo echo",      0xFFAA44 },
     { "Glitch",     "reverse chop & roll fills",      0x00FF9F },
     { "AirGlow",    "silk exciter + de-esser polish", 0x7AD7FF },
-    { "Vocoder",    "harmonic chord talkbox",         0x36F9D8 },
     { "Shimmer",    "celestial octave cloud",         0xC77DFF },
     { "JetSweep",   "metallic flanger & phaser",      0xFF8E3C },
     { "SubDrop",    "808 sub bass + trap growl",      0xFF477E }
@@ -325,21 +322,6 @@ inline const char* kGenreStyleNames[6] = {
     "Chill / 8D Ambient"
 };
 
-inline const DropSpec kVocoderChords[4] = {
-    { "TRIAD",  0.0 },
-    { "7TH",    1.0 },
-    { "OCTAVE", 2.0 },
-    { "POWER",  3.0 }
-};
-
-inline const DropSpec kVocoderTones[5] = {
-    { "SAW AUTO",   0.0 },
-    { "SQR AUTO",   1.0 },
-    { "ROBOT FIX",  2.0 },
-    { "CHOIR AUTO", 3.0 },
-    { "SAW FIX",    4.0 }
-};
-
 inline const DropSpec kShimmerModes[4] = {
     { "OCT UP",  0.0 },
     { "ANGEL+5", 1.0 },
@@ -390,41 +372,9 @@ inline const char* kFactoryChainNames[kNumFactoryChains] = {
     "Trap Lead Vox",
     "Hyperpop Glitch",
     "Dark R&B Throw",
-    "Cyber Vocoder",
+    "Cyber Talk Warp",
     "Arena Anthemic"
 };
-
-inline double estimateLocalPitchHz(const float* bufL, const float* bufR, size_t total, size_t centerPos, double sr, double fallbackHz) {
-    if (!bufL || total < 512 || sr < 8000.0) return fallbackHz;
-    size_t win = std::max<size_t>(256u, std::min<size_t>(2048u, static_cast<size_t>(0.026 * sr)));
-    if (centerPos + win > total) return fallbackHz;
-    size_t minLag = std::max<size_t>(20u, static_cast<size_t>(sr / 480.0));
-    size_t maxLag = std::min<size_t>(win / 2u, static_cast<size_t>(sr / 75.0));
-    if (maxLag <= minLag + 4u) return fallbackHz;
-    double sigE = 0.0;
-    for (size_t i = 0; i < win; i += 2u) {
-        double m = 0.5 * (static_cast<double>(bufL[centerPos + i]) + static_cast<double>(bufR ? bufR[centerPos + i] : bufL[centerPos + i]));
-        sigE += m * m;
-    }
-    double rms = std::sqrt(sigE / static_cast<double>(win / 2u));
-    if (rms < 0.015) return fallbackHz;
-    size_t bestLag = minLag;
-    double bestCorr = 0.0;
-    size_t checkLen = std::min<size_t>(win - maxLag, 512u);
-    for (size_t lag = minLag; lag <= maxLag; ++lag) {
-        double dot = 0.0, eA = 1e-8, eB = 1e-8;
-        for (size_t k = 0; k < checkLen; k += 2u) {
-            double a = 0.5 * (static_cast<double>(bufL[centerPos + k]) + static_cast<double>(bufR ? bufR[centerPos + k] : bufL[centerPos + k]));
-            double b = 0.5 * (static_cast<double>(bufL[centerPos + k + lag]) + static_cast<double>(bufR ? bufR[centerPos + k + lag] : bufL[centerPos + k + lag]));
-            dot += a * b; eA += a * a; eB += b * b;
-        }
-        double norm = dot / std::sqrt(eA * eB);
-        if (norm > bestCorr) { bestCorr = norm; bestLag = lag; }
-    }
-    if (bestCorr < 0.42) return fallbackHz;
-    double hz = sr / static_cast<double>(bestLag);
-    return std::clamp(hz, 75.0, 480.0);
-}
 
 // Semitone step tables for musical scale alignment (chord intervals + root snap)
 inline double snapMidiOffsetToScale(double baseMidi, int keyIdx, int scaleIdx) {
@@ -511,7 +461,7 @@ inline double snapDivisorForMode(int mode) {
 // Smart Signal-Chain Routing: Pass 0 (Tone/Morph Inserts) -> Pass 1 (Harmonic Layers) -> Pass 2 (Mod/Motion) -> Pass 3 (Throws/Space)
 inline int effectChainPass(int eff) {
     switch (eff) {
-        case kFormant: case kWarp: case kDrive: case kPhone: case kVocoder:
+        case kFormant: case kWarp: case kDrive: case kPhone:
         case kAirDeEss: case kTapeStop: case kRise:
             return 0;
         case kDeepVox: case kHighVox: case kSubDrop: case kDoubler:
@@ -527,14 +477,14 @@ inline int effectChainPass(int eff) {
 
 inline int effectChainRank(int eff) {
     static constexpr int kRank[kNumEffects] = {
-        22, 14, 21, 8, 9, 6, 11, 3, 16, 7, 23, 1, 18, 13, 0, 12, 2, 19, 20, 15, 5, 4, 24, 17, 10
+        21, 13, 20, 7, 8, 5, 10, 3, 15, 6, 22, 1, 17, 12, 0, 11, 2, 18, 19, 14, 4, 23, 16, 9
     };
     return kRank[std::clamp(eff, 0, kNumEffects - 1)];
 }
 
 inline bool isChainReplacer(int eff) {
     switch (eff) {
-        case kFormant: case kWarp: case kDrive: case kPhone: case kVocoder:
+        case kFormant: case kWarp: case kDrive: case kPhone:
         case kAirDeEss: case kTapeStop: case kRise:
         case kGlitch: case kChop: case kJetSweep: case kPanning: case kOrbit8D:
             return true;
@@ -648,10 +598,6 @@ inline EffectParams makeDefaultParams(int effectId) {
         case kAirDeEss:
             p.dropA = 0; // SILK
             p.knob1 = 0.66f; p.knob2 = 0.54f; p.knob3 = 0.48f; p.knob4 = 0.24f; p.level = 0.94f;
-            break;
-        case kVocoder:
-            p.dropA = 0; p.dropB = 0; // TRIAD / SAW
-            p.knob1 = 0.62f; p.knob2 = 0.58f; p.knob3 = 0.44f; p.knob4 = 0.36f; p.level = 0.88f;
             break;
         case kShimmer:
             p.dropA = 0; // OCT UP
@@ -1619,7 +1565,7 @@ public:
                         wetR = liveState.dlyR[(liveState.dlyW + kLiveDlyMask + 1u - drag) & kLiveDlyMask];
                         dGain *= 0.15f;
                     }
-                } else if (eff == kVocoder || eff == kWarp) {
+                } else if (eff == kWarp) {
                     int mKey = musicalKey.load();
                     int mScale = musicalScale.load();
                     int st1 = 4, st2 = 7, st3 = -12;
@@ -1632,22 +1578,8 @@ public:
                     liveState.ph2 = std::fmod(liveState.ph2 + n1 / sampleRate, 1.0);
                     liveState.ph3 = std::fmod(liveState.ph3 + n2 / sampleRate, 1.0);
                     float cSaw = static_cast<float>((2.0 * liveState.ph1 - 1.0) + (2.0 * liveState.ph2 - 1.0) + (2.0 * liveState.ph3 - 1.0)) * 0.33f;
-                    if (eff == kWarp) {
-                        wetL = xL * cSaw * 1.45f;
-                        wetR = xR * cSaw * 1.45f;
-                    } else {
-                        float modM = 0.5f * (xL + xR);
-                        float vSumL = 0.0f, vSumR = 0.0f;
-                        for (int b = 0; b < 8; ++b) {
-                            float mB = std::abs(liveState.modBp[b].process(modM));
-                            liveState.vocEnv[b] = liveState.vocEnv[b] * 0.992f + mB * 0.008f;
-                            float gB = std::min(6.0f, liveState.vocEnv[b] * 9.0f);
-                            vSumL += liveState.carBpL[b].process(cSaw) * gB;
-                            vSumR += liveState.carBpR[b].process(cSaw) * gB;
-                        }
-                        wetL = std::tanh(vSumL * 1.25f);
-                        wetR = std::tanh(vSumR * 1.25f);
-                    }
+                    wetL = xL * cSaw * 1.45f;
+                    wetR = xR * cSaw * 1.45f;
                     dGain *= 0.15f;
                 }
             }
@@ -2685,13 +2617,13 @@ public:
             pushNode(kOrbit8D,  w0.first, w1.second, 0.78f, pOr);
             pushNode(kSlapback, w1.first, w1.second, 0.86f, pSl);
             pushNode(kFreeze,   w2.first, w2.second, 0.75f, pFr);
-        } else if (cid == 3) { // Cyber Vocoder
+        } else if (cid == 3) { // Cyber Talk Warp
             chainOverlapFx.store(true); pumpMode.store(0);
-            auto pVc = makeDefaultParams(kVocoder); pVc.dropB = 0; pVc.level = 0.92f;
-            auto pPn = makeDefaultParams(kPanning); pPn.dropA = 1; pPn.level = 0.82f;
-            auto pCh = makeDefaultParams(kChop);    pCh.dropA = 1; pCh.level = 0.84f;
-            auto pTh = makeDefaultParams(kThrowVox);pTh.dropA = 3; pTh.level = 0.76f;
-            pushNode(kVocoder,  w0.first, w2.second, 0.88f, pVc);
+            auto pWp = makeDefaultParams(kWarp);     pWp.dropA = 1; pWp.level = 0.88f;
+            auto pPn = makeDefaultParams(kPanning);  pPn.dropA = 1; pPn.level = 0.82f;
+            auto pCh = makeDefaultParams(kChop);     pCh.dropA = 1; pCh.level = 0.84f;
+            auto pTh = makeDefaultParams(kThrowVox); pTh.dropA = 3; pTh.level = 0.76f;
+            pushNode(kWarp,     w0.first, w2.second, 0.86f, pWp);
             pushNode(kPanning,  w0.first, w1.second, 0.76f, pPn);
             pushNode(kChop,     w1.first, w1.second, 0.80f, pCh);
             pushNode(kThrowVox, w2.first, w2.second, 0.85f, pTh);
@@ -2850,7 +2782,7 @@ public:
             "PHONE", "CHOP", "RISE", "FREEZE", "WARP", "PANNING", "PRISM",
             "FORMANT", "HARMONY", "DRIVE", "ORBIT8D",
             "SLAPBACK", "GLITCH", "AIRGLOW",
-            "VOCODER", "SHIMMER", "JETSWEEP", "SUBDROP"
+            "SHIMMER", "JETSWEEP", "SUBDROP"
         };
         std::string ts = std::to_string(static_cast<int>(std::round(bpm.load()))) + "BPM " + std::string(tsBuf);
         auto writeWav = [&](const std::string& fn, const float* l, const float* r, size_t n) -> bool {
@@ -3213,9 +3145,29 @@ public:
         if (!readBytes(&numEff, 4)) return false;
         EffectParams tmpDef[kNumEffects]{};
         for (int i = 0; i < kNumEffects; ++i) tmpDef[i] = makeDefaultParams(i);
-        uint32_t loadEff = std::min<uint32_t>(numEff, kNumEffects);
-        if (loadEff > 0 && !readBytes(tmpDef, sizeof(EffectParams) * loadEff)) return false;
-        for (uint32_t i = loadEff; i < numEff; ++i) { EffectParams skip; readBytes(&skip, sizeof(skip)); }
+        const bool remapOld25 = (numEff == 25u);
+        if (remapOld25) {
+            for (uint32_t i = 0; i < 25u; ++i) {
+                EffectParams ep{};
+                if (!readBytes(&ep, sizeof(ep))) return false;
+                if (i < 21u) tmpDef[i] = ep;
+                else if (i >= 22u && (i - 1u) < static_cast<uint32_t>(kNumEffects)) tmpDef[i - 1u] = ep;
+            }
+            uint32_t lo = fMask & ((1u << 21) - 1u);
+            uint32_t hi = (fMask >> 22) & 0x7u;
+            fMask = lo | (hi << 21);
+        } else {
+            uint32_t loadEff = std::min<uint32_t>(numEff, kNumEffects);
+            if (loadEff > 0 && !readBytes(tmpDef, sizeof(EffectParams) * loadEff)) return false;
+            for (uint32_t i = loadEff; i < numEff; ++i) { EffectParams skip; readBytes(&skip, sizeof(skip)); }
+        }
+        auto mapOldEff = [&](int eid) -> int {
+            if (remapOld25) {
+                if (eid == 21) return kWarp;
+                if (eid > 21) return std::clamp(eid - 1, 0, kNumEffects - 1);
+            }
+            return std::clamp(eid, 0, kNumEffects - 1);
+        };
 
         uint32_t regCount = 0;
         if (!readBytes(&regCount, 4)) return false;
@@ -3228,7 +3180,7 @@ public:
                 DiskRegionV4 dr{};
                 if (!readBytes(&dr, sizeof(DiskRegionV4))) return false;
                 r.id = dr.id;
-                r.effectId = std::clamp(dr.effectId, 0, kNumEffects - 1);
+                r.effectId = mapOldEff(dr.effectId);
                 r.startSec = dr.startSec;
                 r.endSec = dr.endSec;
                 r.params = dr.params;
@@ -3244,7 +3196,7 @@ public:
                 DiskRegionV3 dr{};
                 if (!readBytes(&dr, sizeof(DiskRegionV3))) return false;
                 r.id = dr.id;
-                r.effectId = std::clamp(dr.effectId, 0, kNumEffects - 1);
+                r.effectId = mapOldEff(dr.effectId);
                 r.startSec = dr.startSec;
                 r.endSec = dr.endSec;
                 r.params = dr.params;
@@ -3259,7 +3211,7 @@ public:
                 DiskRegionV2 dr{};
                 if (!readBytes(&dr, sizeof(DiskRegionV2))) return false;
                 r.id = dr.id;
-                r.effectId = std::clamp(dr.effectId, 0, kNumEffects - 1);
+                r.effectId = mapOldEff(dr.effectId);
                 r.startSec = dr.startSec;
                 r.endSec = dr.endSec;
                 r.params = dr.params;
@@ -3456,7 +3408,7 @@ public:
             "Phone", "Chop", "Rise", "Freeze", "Warp", "Panning", "Prism",
             "Formant", "Harmony", "Drive", "Orbit8D",
             "Slapback", "Glitch", "AirGlow",
-            "Vocoder", "Shimmer", "JetSweep", "SubDrop"
+            "Shimmer", "JetSweep", "SubDrop"
         };
         int tagEff = (!regions.empty()) ? regions.back().effectId : std::clamp(activeEff, 0, kNumEffects - 1);
         char nameBuf[96];
@@ -4405,7 +4357,6 @@ private:
         if (eff == kSlapback)   { p.dropA = static_cast<int>(nextU() % 4); }
         if (eff == kGlitch)     { p.dropA = static_cast<int>(nextU() % 4); p.dropB = static_cast<int>(1 + (nextU() % 4)); }
         if (eff == kAirDeEss)   { p.dropA = static_cast<int>(nextU() % 4); }
-        if (eff == kVocoder)    { p.dropA = static_cast<int>(nextU() % 4); p.dropB = static_cast<int>(nextU() % 4); }
         if (eff == kShimmer)    { p.dropA = static_cast<int>(nextU() % 4); }
         if (eff == kJetSweep)   { p.dropA = static_cast<int>(nextU() % 4); p.dropB = static_cast<int>(1 + (nextU() % 4)); }
         if (eff == kSubDrop)    { p.dropA = static_cast<int>(nextU() % 4); }
@@ -4627,7 +4578,7 @@ private:
         int introEff = kBackverb, outroEff = kThrowVox;
 
         if (genre == 1) { // Trap / Mahraganat
-            static const int p[6] = { kStutterVox, kSubDrop, kThrowVox, kVocoder, kSlapback, kGlitch };
+            static const int p[6] = { kStutterVox, kSubDrop, kThrowVox, kWarp, kSlapback, kGlitch };
             static const int iC[3] = { kStutterVox, kSubDrop, kBackverb };
             static const int oC[3] = { kThrowVox, kTapeStop, kGlitch };
             for (int k = 0; k < 6; ++k) shuffled[k] = p[k];
@@ -4645,7 +4596,7 @@ private:
             for (int k = 0; k < 6; ++k) shuffled[k] = p[k];
             introEff = iC[nextU() % 3]; outroEff = oC[nextU() % 3];
         } else if (genre == 4) { // EDM / Hyperpop
-            static const int p[6] = { kChop, kVocoder, kJetSweep, kGlitch, kOrbit8D, kRise };
+            static const int p[6] = { kChop, kPrism, kJetSweep, kGlitch, kOrbit8D, kRise };
             static const int iC[3] = { kRise, kJetSweep, kStutterVox };
             static const int oC[3] = { kShimmer, kThrowVox, kGlitch };
             for (int k = 0; k < 6; ++k) shuffled[k] = p[k];
@@ -4660,13 +4611,13 @@ private:
             static const int stylePools[10][6] = {
                 { kDoubler,   kPanning,    kShimmer,    kThrowVox,   kHarmony,  kAirDeEss },
                 { kStutterVox, kSubDrop,   kDrive,      kThrowVox,   kSlapback, kGlitch   },
-                { kPhone,     kVocoder,    kOrbit8D,    kThrowVox,   kFormant,  kFreeze   },
+                { kPhone,     kWarp,       kOrbit8D,    kThrowVox,   kFormant,  kFreeze   },
                 { kHighVox,   kHarmony,    kPrism,      kShimmer,    kOrbit8D,  kAirDeEss },
-                { kChop,      kJetSweep,   kGlitch,     kVocoder,    kDrive,    kStutterVox},
+                { kChop,      kJetSweep,   kGlitch,     kPrism,      kDrive,    kStutterVox},
                 { kFreeze,    kShimmer,    kOrbit8D,    kHarmony,    kThrowVox, kSlapback },
                 { kFormant,   kSubDrop,    kDeepVox,    kTapeStop,   kThrowVox, kGlitch   },
                 { kOrbit8D,   kHarmony,    kJetSweep,   kSlapback,   kThrowVox, kAirDeEss },
-                { kDrive,     kPhone,      kSlapback,   kVocoder,    kThrowVox, kChop     },
+                { kDrive,     kPhone,      kSlapback,   kFormant,    kThrowVox, kChop     },
                 { kHarmony,   kPrism,      kShimmer,    kBackverb,   kJetSweep, kSubDrop  }
             };
             static const int introChoices[6] = { kBackverb, kRise, kPhone, kStutterVox, kJetSweep, kAirDeEss };
@@ -6084,114 +6035,6 @@ private:
                     for (size_t i = 0; i < tailPad; ++i) {
                         dstLaneL[kAirDeEss][s0 + i] += (outL[i] + revL[i] * haloAmt) * rLevel;
                         dstLaneR[kAirDeEss][s0 + i] += (outR[i] + revR[i] * haloAmt) * rLevel;
-                    }
-                    break;
-                }
-
-                case kVocoder: {
-                    // 8-Band Key & Scale Locked Harmonic Chord Talkbox / Auto-Pitch Follow Vocoder
-                    int chordMode = std::clamp(reg.params.dropA, 0, 3);
-                    int carWave   = std::clamp(reg.params.dropB, 0, 4);
-                    bool autoFollow = (carWave == 0 || carWave == 1 || carWave == 3);
-                    int oscKind   = (carWave == 1) ? 1 : ((carWave == 2) ? 2 : ((carWave == 3) ? 3 : 0));
-                    int mKey      = synthKey.load();
-                    int mScale    = synthScale.load();
-                    int st1 = 4, st2 = 7, st3 = -12;
-                    resolveScaleChordIntervals(std::max(1, mScale), (chordMode == 3) ? 2 : chordMode, st1, st2, st3);
-                    int rootMidi = 48 + mKey; // C3..B3 root anchor
-                    double fixedRootHz = 440.0 * std::pow(2.0, (rootMidi - 69) / 12.0);
-                    double notes[4] = {
-                        fixedRootHz,
-                        440.0 * std::pow(2.0, (rootMidi + st1 - 69) / 12.0),
-                        440.0 * std::pow(2.0, (rootMidi + st2 - 69) / 12.0),
-                        440.0 * std::pow(2.0, (rootMidi + ((chordMode == 1) ? 10 : 12) - 69) / 12.0)
-                    };
-
-                    static const double kBands[8] = { 190.0, 340.0, 580.0, 960.0, 1580.0, 2550.0, 4100.0, 6600.0 };
-                    float envBank[8]{};
-                    Biquad modBp[8], carBpL[8], carBpR[8];
-                    for (int b = 0; b < 8; ++b) {
-                        modBp[b].setBandPass(synthSr, kBands[b], 3.4);
-                        carBpL[b].setBandPass(synthSr, kBands[b], 3.4);
-                        carBpR[b].setBandPass(synthSr, kBands[b], 3.4);
-                    }
-
-                    double ph[4]{}, detPh[4]{};
-                    float detAmt = 0.002f + reg.params.knob3 * 0.012f;
-                    float attV = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.004 * synthSr)));
-                    float relV = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.055 * synthSr)));
-
-                    size_t tailPad = std::min<size_t>(total - s0, len + static_cast<size_t>(0.95 * synthSr));
-                    std::vector<float> vocL(tailPad, 0.0f), vocR(tailPad, 0.0f);
-                    float carGain = 0.65f + reg.params.knob1 * 0.65f;
-                    float wide = reg.params.knob3 * 0.72f;
-                    size_t pitchHop = std::max<size_t>(256u, static_cast<size_t>(0.016 * synthSr));
-                    double smoothRootHz = fixedRootHz;
-
-                    for (size_t i = 0; i < len; ++i) {
-                        if (autoFollow && (i % pitchHop) == 0u) {
-                            double estHz = estimateLocalPitchHz(chInL.data(), chInR.data(), total, s0 + i, synthSr, smoothRootHz);
-                            double midi = 69.0 + 12.0 * std::log2(std::max(40.0, estHz) / 440.0);
-                            if (mScale > 0) midi = snapMidiOffsetToScale(midi, mKey, mScale);
-                            double snappedHz = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
-                            smoothRootHz = smoothRootHz * 0.55 + snappedHz * 0.45;
-                            notes[0] = smoothRootHz;
-                            notes[1] = smoothRootHz * std::pow(2.0, st1 / 12.0);
-                            notes[2] = smoothRootHz * std::pow(2.0, st2 / 12.0);
-                            notes[3] = smoothRootHz * std::pow(2.0, ((chordMode == 1) ? 10 : 12) / 12.0);
-                        }
-                        float modS = 0.5f * (chInL[s0 + i] + chInR[s0 + i]);
-                        float cL = 0.0f, cR = 0.0f;
-                        for (int n = 0; n < 4; ++n) {
-                            double inc = notes[n] / synthSr;
-                            ph[n] += inc; if (ph[n] >= 1.0) ph[n] -= 1.0;
-                            double incD = (notes[n] * (1.0 + ((n & 1) ? detAmt : -detAmt))) / synthSr;
-                            detPh[n] += incD; if (detPh[n] >= 1.0) detPh[n] -= 1.0;
-
-                            auto genOsc = [&](double p) -> float {
-                                if (oscKind == 1) return (p < 0.5) ? 0.8f : -0.8f; // SQUARE
-                                if (oscKind == 2) return static_cast<float>(std::sin(2.0 * kPi * p) + 0.55 * std::sin(6.0 * kPi * p)); // ROBOT
-                                if (oscKind == 3) return static_cast<float>(2.0 * p - 1.0) * 0.6f + 0.4f * static_cast<float>(std::sin(2.0 * kPi * p)); // CHOIR
-                                return static_cast<float>(2.0 * p - 1.0); // SAW
-                            };
-                            cL += genOsc(ph[n]) * 0.25f;
-                            cR += genOsc(detPh[n]) * 0.25f;
-                        }
-                        if (oscKind == 2) {
-                            float buzz = static_cast<float>(std::sin(2.0 * kPi * 95.0 * static_cast<double>(i) / synthSr));
-                            cL = cL * 0.7f + buzz * 0.3f;
-                            cR = cR * 0.7f + buzz * 0.3f;
-                        }
-
-                        float sumL = 0.0f, sumR = 0.0f;
-                        for (int b = 0; b < 8; ++b) {
-                            float mB = std::abs(modBp[b].process(modS));
-                            envBank[b] = (mB > envBank[b]) ? (attV * envBank[b] + (1.0f - attV) * mB)
-                                                           : (relV * envBank[b] + (1.0f - relV) * mB);
-                            float gB = std::min(6.5f, envBank[b] * 9.5f);
-                            float yL = carBpL[b].process(cL) * gB;
-                            float yR = carBpR[b].process(cR) * gB;
-                            float pan = ((b & 1) ? -wide : wide);
-                            sumL += yL * (1.0f - pan * 0.4f) + yR * (pan * 0.4f);
-                            sumR += yR * (1.0f + pan * 0.4f) - yL * (pan * 0.2f);
-                        }
-                        float env = cosineFadeEnv(i, len, edgeIn, edgeOut);
-                        float cons = (modS - cL * 0.0f);
-                        float sibilant = 0.0f;
-                        if (i > 0) sibilant = (modS - 0.5f * (chInL[s0 + i - 1] + chInR[s0 + i - 1])) * 0.22f * reg.params.knob2;
-                        vocL[i] = std::tanh((sumL * carGain + sibilant + cons * 0.10f) * 1.15f) * env;
-                        vocR[i] = std::tanh((sumR * carGain + sibilant + cons * 0.10f) * 1.15f) * env;
-                        dstDryMute[s0 + i] = std::min(dstDryMute[s0 + i], 1.0f - env * 0.85f);
-                    }
-                    Biquad toneL, toneR;
-                    toneL.setHighShelf(synthSr, 3200.0, (reg.params.knob2 - 0.35) * 8.0); toneR = toneL;
-                    toneL.processBlock(vocL); toneR.processBlock(vocR);
-                    std::vector<float> revL, revR;
-                    renderDiffusedReverb(vocL, vocR, revL, revR, synthSr, 0.48f, 0.72f);
-                    float sp = reg.params.knob4 * 0.54f;
-                    for (size_t i = 0; i < tailPad; ++i) {
-                        dstLaneL[kVocoder][s0 + i] += (vocL[i] + revL[i] * sp) * rLevel;
-                        dstLaneR[kVocoder][s0 + i] += (vocR[i] + revR[i] * sp) * rLevel;
                     }
                     break;
                 }

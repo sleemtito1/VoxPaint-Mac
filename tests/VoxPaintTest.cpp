@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
     eng.setAutoPersistFavorites(false);
     eng.setLoopPlayback(false);
 
-    // 3. Test Capture + Mono->Stereo audio routing + all 25 effects (~12.7s capture)
+    // 3. Test Capture + Mono->Stereo audio routing + all 24 effects (~12.7s capture)
     eng.toggleCapture();
     juce::AudioBuffer<float> buf(2, 512);
     juce::MidiBuffer midi;
@@ -145,8 +145,8 @@ int main(int argc, char** argv) {
         auto snapRegs = eng.getRegionsSnapshot();
         int orbitId = snapRegs[17].id;
         int airId   = snapRegs[20].id;
-        int vocId   = snapRegs[21].id;
-        int subId   = snapRegs[24].id;
+        int shmId   = snapRegs[21].id;
+        int subId   = snapRegs[23].id;
         double oldStart = snapRegs[17].startSec;
         if (!eng.moveRegion(orbitId, oldStart + 0.30, true)) return 40;
         PaintRegion movedPr;
@@ -157,10 +157,10 @@ int main(int argc, char** argv) {
         PaintRegion swappedPr;
         if (!eng.getRegionById(airId, swappedPr) || swappedPr.effectId != kSlapback) return 48;
 
-        // Split Vocoder region at midpoint & Copy/Paste SubDrop settings onto right half
-        PaintRegion vocPr;
-        if (!eng.getRegionById(vocId, vocPr)) return 60;
-        int splitRightId = eng.splitRegionAt(vocId, 0.5 * (vocPr.startSec + vocPr.endSec));
+        // Split Shimmer region at midpoint & Copy/Paste SubDrop settings onto right half
+        PaintRegion shmPr;
+        if (!eng.getRegionById(shmId, shmPr)) return 60;
+        int splitRightId = eng.splitRegionAt(shmId, 0.5 * (shmPr.startSec + shmPr.endSec));
         if (splitRightId < 0) return 61;
         PaintRegion subPr;
         if (!eng.getRegionById(subId, subPr)) return 62;
@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
         eng.setSmartGateAmount(0.55f);
         eng.setAutoCaptureOnPlay(true);
         eng.toggleEffectFavorite(kBackverb);
-        eng.toggleEffectFavorite(kVocoder);
+        eng.toggleEffectFavorite(kPrism);
         proc->setWetMixFromUi(0.75f);
         proc->setOutTrimNormFromUi(0.50f);
         proc->setPumpDepthFromUi(0.42f);
@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
         // Test Clip Normalize to -1.0 dBFS (~0.891f)
         if (!eng.normalizeCapture(0.89125f)) return 69;
 
-        // Test Factory Chain bank (e.g. Cyber Vocoder + Trap Lead Vox)
+        // Test Factory Chain bank (e.g. Cyber Talk Warp + Trap Lead Vox)
         if (!eng.applyFactoryChain(3) || eng.getRegionsSnapshot().empty()) return 70;
         if (!eng.applyFactoryChain(0) || eng.getRegionsSnapshot().empty()) return 71;
 
@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     eng.setPumpMode(2);
     eng.setLimiterEnabled(true);
     eng.setAutoCaptureOnPlay(true);
-    eng.setFavMask((1u << kBackverb) | (1u << kVocoder) | (1u << kShimmer));
+    eng.setFavMask((1u << kBackverb) | (1u << kPrism) | (1u << kShimmer));
     proc->setWetMixFromUi(0.75f);
     proc->setOutTrimNormFromUi(0.50f);
     proc->setPumpDepthFromUi(0.42f);
@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
         proc2->getEngine().getSavedUiWidth() != 1120 ||
         proc2->getEngine().getSavedUiHeight() != 772 ||
         !proc2->getEngine().isEffectFavorite(kBackverb) ||
-        !proc2->getEngine().isEffectFavorite(kVocoder) ||
+        !proc2->getEngine().isEffectFavorite(kPrism) ||
         recalledRegs.empty() ||
         std::abs(recalledRegs.back().regionMix - 0.45f) > 0.02f ||
         !recalledRegs.back().parallelBypassChain ||
@@ -423,7 +423,7 @@ int main(int argc, char** argv) {
         std::printf("StateRecallVP06 bytes=%zu + LegacyVP02 + VxPresetImport OK\n", stateBlock.getSize());
     }
 
-    // 5. Render Editor Snapshot (10s Showcase w/ Vocoder/Shimmer/JetSweep/SubDrop + locked + muted) to PNG
+    // 5. Render Editor Snapshot (10s Showcase w/ Shimmer/JetSweep/SubDrop + locked + muted) to PNG
     std::unique_ptr<juce::AudioProcessorEditor> ed(proc->createEditor());
     ed->setBounds(0, 0, kUiWidth, kUiHeight);
     ed->resized();

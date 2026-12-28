@@ -200,7 +200,7 @@ public:
             const char* bullets[] = {
                 "Apple Silicon (arm64) + Intel",
                 "VST3 + AudioUnit (Logic Pro)",
-                "25 Vocal Paint DSP Effects",
+                "24 Vocal Paint DSP Effects",
                 "SLOT A/B Compare & WET Only",
                 "7 VST3/AU Automations & Width",
                 "Full VP07 Audio Project Recall",
