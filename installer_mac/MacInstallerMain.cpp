@@ -200,11 +200,11 @@ public:
             const char* bullets[] = {
                 "Apple Silicon (arm64) + Intel",
                 "VST3 + AudioUnit (Logic Pro)",
-                "Standalone macOS App",
                 "25 Vocal Paint DSP Effects",
                 "SLOT A/B Compare & WET Only",
-                "Beat Snap, Arrow Nudge & Trim",
-                "Full VP06 Audio Project Recall",
+                "7 VST3/AU Automations & Width",
+                "Full VP07 Audio Project Recall",
+                "Auto-Saved Favorites & Win Size",
                 "Stems / Mix / WET SUM Export"
             };
             for (int i = 0; i < 8; ++i) {

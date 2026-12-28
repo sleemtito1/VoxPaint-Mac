@@ -2024,6 +2024,27 @@ public:
         return false;
     }
 
+    bool moveRegionGroup(const std::vector<std::pair<int, double>>& targets, bool reRender = true, bool async = false) {
+        if (targets.empty()) return false;
+        WinLockGuard lock(dataMutex);
+        double maxDur = std::max(0.1, static_cast<double>(capturedFrames.load()) / sampleRate);
+        bool moved = false;
+        for (const auto& kv : targets) {
+            for (auto& r : regions) {
+                if (r.id == kv.first && !r.locked) {
+                    double span = std::max(0.04, r.endSec - r.startSec);
+                    double ns = std::clamp(kv.second, 0.0, std::max(0.0, maxDur - span));
+                    r.startSec = ns;
+                    r.endSec = std::min(maxDur, ns + span);
+                    moved = true;
+                    break;
+                }
+            }
+        }
+        if (moved && reRender) { if (async) requestAsyncRender(); else renderAllLanesLocked(); }
+        return moved;
+    }
+
     bool nudgeSelectedRegions(const std::vector<int>& ids, double deltaSec) {
         WinLockGuard lock(dataMutex);
         if (ids.empty() || std::abs(deltaSec) < 1e-6) return false;
@@ -2224,6 +2245,43 @@ public:
             }
         }
         return -1;
+    }
+
+    std::vector<int> splitRegionIntoWords(int regionId) {
+        WinLockGuard lock(dataMutex);
+        if (capturedFrames.load() == 0) return {};
+        PaintRegion orig{};
+        size_t origIdx = regions.size();
+        for (size_t i = 0; i < regions.size(); ++i) {
+            if (regions[i].id == regionId) { orig = regions[i]; origIdx = i; break; }
+        }
+        if (origIdx >= regions.size() || orig.locked) return {};
+        std::vector<std::pair<double, double>> words;
+        detectAllWordsLocked(words, false);
+        std::vector<std::pair<double, double>> clipped;
+        for (const auto& w : words) {
+            double sa = std::max(orig.startSec, w.first);
+            double sb = std::min(orig.endSec, w.second);
+            if (sb - sa >= 0.08) clipped.emplace_back(sa, sb);
+        }
+        if (clipped.size() < 2) return {};
+        undoStack.push_back(regions);
+        redoStack.clear();
+        regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(origIdx));
+        std::vector<int> outIds;
+        for (const auto& sp : clipped) {
+            PaintRegion nr = orig;
+            nr.id = nextRegionId++;
+            nr.startSec = sp.first;
+            nr.endSec = sp.second;
+            nr.fadeInMs = std::min(orig.fadeInMs, 20.0f);
+            nr.fadeOutMs = std::min(orig.fadeOutMs, 24.0f);
+            regions.push_back(nr);
+            outIds.push_back(nr.id);
+        }
+        if (!outIds.empty()) selectedRegionId.store(outIds.front());
+        renderAllLanesLocked();
+        return outIds;
     }
 
     bool applyCopiedSettings(int regionId, int eff, const EffectParams& p, float gain, float finMs, float foutMs,
@@ -2794,7 +2852,7 @@ public:
             "SLAPBACK", "GLITCH", "AIRGLOW",
             "VOCODER", "SHIMMER", "JETSWEEP", "SUBDROP"
         };
-        std::string ts(tsBuf);
+        std::string ts = std::to_string(static_cast<int>(std::round(bpm.load()))) + "BPM " + std::string(tsBuf);
         auto writeWav = [&](const std::string& fn, const float* l, const float* r, size_t n) -> bool {
             return export24Bit.load() ? writeStereoWav24(fn, l, r, n, static_cast<uint32_t>(sampleRate))
                                       : writeStereoWav32(fn, l, r, n, static_cast<uint32_t>(sampleRate));
@@ -2911,6 +2969,32 @@ public:
         return export24Bit.load()
             ? writeStereoWav24(wavPath, outL.data(), outR.data(), trimmedLen, static_cast<uint32_t>(sampleRate))
             : writeStereoWav32(wavPath, outL.data(), outR.data(), trimmedLen, static_cast<uint32_t>(sampleRate));
+    }
+
+    std::string exportRegionWavToDir(int regionId, const std::string& dir) {
+        PaintRegion pr{};
+        if (!getRegionById(regionId, pr)) return {};
+        std::filesystem::path baseDir = pathFromUtf8(dir);
+        std::error_code ec;
+        std::filesystem::create_directories(baseDir, ec);
+        std::time_t now = std::time(nullptr);
+        std::tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &now);
+#else
+        localtime_r(&lt, &now);
+#endif
+        char tsBuf[32];
+        std::snprintf(tsBuf, sizeof(tsBuf), "%02d%02d%02d-%02d%02d%02d",
+                      (lt.tm_year + 1900) % 100, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
+        std::string ename = kEffectMeta[std::clamp(pr.effectId, 0, kNumEffects - 1)].name;
+        for (char& ch : ename) {
+            if (ch == ' ') ch = '_';
+            else ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+        int bpmTag = static_cast<int>(std::round(bpm.load()));
+        std::string fn = utf8FromPath(baseDir / (ename + "_PHRASE " + std::to_string(bpmTag) + "BPM " + tsBuf + ".wav"));
+        return exportRegionWavToFile(regionId, fn) ? fn : std::string{};
     }
 
     // Full Project Recall Serialization (VP03 + backward-compatible VP02/VP01 readers)

@@ -651,10 +651,39 @@ int main(int argc, char** argv) {
         if (rDrv >= 0) eng.removeRegionById(rDrv);
         if (matchedDrivePk >= rawDrivePk * 0.98f || matchedDrivePk < 0.05f) return 95;
 
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f\n",
+        // Phrase directory export with BPM tag + Multi-Region moveRegionGroup check
+        std::string phraseOut = eng.exportRegionWavToDir(rTrimId, tempDir.getFullPathName().toStdString());
+        if (phraseOut.empty() || phraseOut.find("_PHRASE") == std::string::npos || phraseOut.find("BPM") == std::string::npos) return 96;
+        juce::File(juce::String::fromUTF8(phraseOut.c_str())).deleteFile();
+        int rGrp1 = eng.addRegion(kBackverb, 0.20, 0.45);
+        int rGrp2 = eng.addRegion(kShimmer, 0.60, 0.85);
+        if (rGrp1 < 0 || rGrp2 < 0) return 97;
+        eng.moveRegionGroup({ { rGrp1, 0.35 }, { rGrp2, 0.75 } });
+        PaintRegion prG1{}, prG2{};
+        if (!eng.getRegionById(rGrp1, prG1) || !eng.getRegionById(rGrp2, prG2) ||
+            std::abs(prG1.startSec - 0.35) > 0.01 || std::abs(prG2.startSec - 0.75) > 0.01) return 98;
+        eng.removeRegionById(rGrp1);
+        eng.removeRegionById(rGrp2);
+
+        // splitRegionIntoWords check on 2 separated vocal bursts
+        std::vector<float> wordsBufL(44100 * 3, 0.0f), wordsBufR(44100 * 3, 0.0f);
+        for (int i = 8820; i < 22050; ++i) {
+            float s = static_cast<float>(0.35 * std::sin(2.0 * kPi * 240.0 * i / 44100.0));
+            wordsBufL[static_cast<size_t>(i)] = wordsBufR[static_cast<size_t>(i)] = s;
+        }
+        for (int i = 44100; i < 66150; ++i) {
+            float s = static_cast<float>(0.35 * std::sin(2.0 * kPi * 300.0 * i / 44100.0));
+            wordsBufL[static_cast<size_t>(i)] = wordsBufR[static_cast<size_t>(i)] = s;
+        }
+        eng2.loadStereoBuffer(wordsBufL.data(), wordsBufR.data(), wordsBufL.size(), 44100.0);
+        int wideId = eng2.addRegion(kPhone, 0.10, 1.70);
+        auto splitWordIds = eng2.splitRegionIntoWords(wideId);
+        if (splitWordIds.size() < 2) return 99;
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
                     tailActive, tailMuted, midRampPeak, postRampPeak,
-                    maxStereoDiff, rawDrivePk, matchedDrivePk);
+                    maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size());
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

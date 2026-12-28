@@ -2505,10 +2505,10 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
     }
 
     if (canDragOut && rcDragOut.contains(mouseX, mouseY) && openPopup == PopupKind::None) {
-        RectF rcTip{ rcDragOut.left - 36.0f, rcDragOut.bottom + 4.0f, rcDragOut.right, rcDragOut.bottom + 24.0f };
+        RectF rcTip{ rcDragOut.left - 82.0f, rcDragOut.bottom + 4.0f, rcDragOut.right, rcDragOut.bottom + 24.0f };
         g.setColour(colF(0.09f, 0.07f, 0.16f, 0.96f)); g.fillRoundedRectangle(rcTip.j(), 6.0f);
         g.setColour(colF(0.45f, 0.40f, 0.65f, 0.9f)); g.drawRoundedRectangle(rcTip.j(), 6.0f, 1.0f);
-        drawTextFit(g, "Bar " + juce::String(engine->getCaptureStartBar()) + "  |  R-Click: Save WAVs", rcTip, 10.0f, true, colF(0.95f, 0.95f, 1.0f, 1.0f));
+        drawTextFit(g, "Bar " + juce::String(engine->getCaptureStartBar()) + " | Shift+Drag: Phrase | R-Click: Save", rcTip, 9.6f, true, colF(0.95f, 0.95f, 1.0f, 1.0f));
     }
 
     if (showHelpModal) {
@@ -2673,6 +2673,7 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
             "Hear Solo",
             "Loop Phrase (Double-Click / R)",
             "Split Here",
+            "Split into Words",
             "Copy Settings (Ctrl+C)",
             copiedSettings.valid ? "Paste Settings (Ctrl+V)" : "Paste Settings (Empty)",
             (hasR && pr.muted)   ? "Unmute Region" : "Mute Region",
@@ -2852,11 +2853,14 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
                 int rightId = engine->splitRegionAt(contextRegionId, contextClickSec);
                 if (rightId >= 0) multiSelectedIds = { rightId };
             } else if (idx == 3) {
+                auto splitIds = engine->splitRegionIntoWords(contextRegionId);
+                if (!splitIds.empty()) multiSelectedIds = splitIds;
+            } else if (idx == 4) {
                 PaintRegion pr;
                 if (engine->getRegionById(contextRegionId, pr)) {
                     copiedSettings = { true, pr.effectId, pr.params, pr.regionGain, pr.regionMix, pr.fadeInMs, pr.fadeOutMs, pr.parallelBypassChain, pr.killDry };
                 }
-            } else if (idx == 4) {
+            } else if (idx == 5) {
                 if (copiedSettings.valid) {
                     engine->applyCopiedSettings(contextRegionId, copiedSettings.effectId, copiedSettings.params,
                                                 copiedSettings.regionGain, copiedSettings.fadeInMs, copiedSettings.fadeOutMs,
@@ -2864,21 +2868,21 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
                     activeEffect = copiedSettings.effectId;
                     engine->setLiveEffectId(activeEffect);
                 }
-            } else if (idx == 5) engine->toggleRegionMute(contextRegionId);
-            else if (idx == 6) engine->toggleRegionKillDry(contextRegionId);
-            else if (idx == 7) engine->toggleRegionLock(contextRegionId);
-            else if (idx == 8) engine->toggleRegionParallelBypass(contextRegionId);
-            else if (idx == 9) engine->duplicateRegion(contextRegionId);
-            else if (idx == 10) {
+            } else if (idx == 6) engine->toggleRegionMute(contextRegionId);
+            else if (idx == 7) engine->toggleRegionKillDry(contextRegionId);
+            else if (idx == 8) engine->toggleRegionLock(contextRegionId);
+            else if (idx == 9) engine->toggleRegionParallelBypass(contextRegionId);
+            else if (idx == 10) engine->duplicateRegion(contextRegionId);
+            else if (idx == 11) {
                 int rid = contextRegionId;
                 openPopup = PopupKind::None; popupItems.clear();
                 triggerExportPhraseWav(rid);
                 return;
-            } else if (idx == 11) {
+            } else if (idx == 12) {
                 openPopup = PopupKind::SwapEffect;
                 buildPopupItems(openPopup, eff, EffectParams{});
                 return;
-            } else if (idx == 12) {
+            } else if (idx == 13) {
                 engine->removeRegionById(contextRegionId);
                 multiSelectedIds.clear();
             }
@@ -3003,6 +3007,7 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
     EffectParams p = engine->getActiveParams(selId, eff);
     if (openPopup == PopupKind::DropA) p.dropA = idx;
     else if (openPopup == PopupKind::DropB) p.dropB = idx;
+    if (selId >= 0) engine->pushUndoSnapshot();
     engine->updateRegionParams(selId, eff, p);
     openPopup = PopupKind::None;
     popupItems.clear();
@@ -3059,10 +3064,17 @@ void VoxPaintEditor::updateHoverBtn(float x, float y) {
     }
 }
 
-void VoxPaintEditor::triggerDragOut() {
+void VoxPaintEditor::triggerDragOut(bool singlePhrase) {
     auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("VoxPaint_Out");
     tempDir.createDirectory();
-    auto files = engine->exportStemsToDir(tempDir.getFullPathName().toStdString());
+    std::vector<std::string> files;
+    int selReg = engine->getSelectedRegionId();
+    if (singlePhrase && selReg >= 0) {
+        std::string pf = engine->exportRegionWavToDir(selReg, tempDir.getFullPathName().toStdString());
+        if (!pf.empty()) files.push_back(pf);
+    } else {
+        files = engine->exportStemsToDir(tempDir.getFullPathName().toStdString());
+    }
     if (files.empty()) return;
     juce::StringArray juceFiles;
     for (const auto& f : files) juceFiles.add(juce::String::fromUTF8(f.c_str()));
@@ -3691,7 +3703,7 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
                     auto it = std::find(multiSelectedIds.begin(), multiSelectedIds.end(), ph.regionId);
                     if (it != multiSelectedIds.end()) multiSelectedIds.erase(it);
                     else multiSelectedIds.push_back(ph.regionId);
-                } else {
+                } else if (std::find(multiSelectedIds.begin(), multiSelectedIds.end(), ph.regionId) == multiSelectedIds.end()) {
                     multiSelectedIds = { ph.regionId };
                 }
                 engine->setSelectedRegionId(ph.regionId);
@@ -3707,6 +3719,13 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
                         dragAnchorSec = xToSec(x);
                         altDragClonePending = e.mods.isAltDown();
                         moveUndoPushed = false;
+                        dragGroupStarts.clear();
+                        for (int mid : multiSelectedIds) {
+                            PaintRegion mr;
+                            if (engine->getRegionById(mid, mr) && !mr.locked) {
+                                dragGroupStarts.emplace_back(mid, mr.startSec);
+                            }
+                        }
                     }
                 }
                 repaint(); return;
@@ -3840,7 +3859,7 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
 
     if (pressedBtn == 5 && !dragOutTriggered && std::hypot(mouseX - downMouseX, mouseY - downMouseY) > 4.0f) {
         dragOutTriggered = true;
-        triggerDragOut();
+        triggerDragOut(e.mods.isShiftDown());
         pressedBtn = 0;
         return;
     }
@@ -3878,6 +3897,8 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
                 altDragClonePending = false;
                 if (newId >= 0) {
                     dragRegionId = newId;
+                    multiSelectedIds = { newId };
+                    dragGroupStarts = { { newId, origStartSec } };
                     moveUndoPushed = true;
                 }
             } else if (!moveUndoPushed) {
@@ -3887,7 +3908,15 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
             double delta = xToSec(mouseX) - dragAnchorSec;
             double targetStart = origStartSec + delta;
             if (!e.mods.isAltDown() && engine->getSnapMode() > 0) targetStart = engine->quantizeSec(targetStart);
-            engine->moveRegion(dragRegionId, targetStart, true, true);
+            double snappedDelta = targetStart - origStartSec;
+            if (dragGroupStarts.size() > 1) {
+                std::vector<std::pair<int, double>> targets;
+                targets.reserve(dragGroupStarts.size());
+                for (const auto& gs : dragGroupStarts) targets.emplace_back(gs.first, gs.second + snappedDelta);
+                engine->moveRegionGroup(targets, true, true);
+            } else {
+                engine->moveRegion(dragRegionId, targetStart, true, true);
+            }
         }
     } else if (dragMode == DragMode::PaintNew && activeEffect >= 0) {
         double rawS = xToSec(mouseX);
@@ -3931,19 +3960,24 @@ void VoxPaintEditor::mouseUp(const juce::MouseEvent& e) {
     float upX = pt.x;
 
     if (!e.mods.isPopupMenu() && pressedBtn == 5 && !dragOutTriggered && rcDragOut.contains(upX, pt.y) && !engine->getRegionsSnapshot().empty()) {
-        triggerDragOut();
+        triggerDragOut(e.mods.isShiftDown());
     }
 
     DragMode finishedMode = dragMode;
+    int finishedRegion = dragRegionId;
     int finishedKnob = activeKnobSlot;
     bool moved = moveUndoPushed;
     dragMode = DragMode::None;
     dragRegionId = -1;
+    dragGroupStarts.clear();
     activeKnobSlot = -1;
     altDragClonePending = false;
     moveUndoPushed = false;
     pressedBtn = 0;
     lastDragX = -1.0f;
+    if (finishedMode == DragMode::MoveRegion && !moved && !e.mods.isShiftDown() && finishedRegion >= 0 && multiSelectedIds.size() > 1) {
+        multiSelectedIds = { finishedRegion };
+    }
 
     if (finishedMode == DragMode::PaintNew && activeEffect >= 0) {
         float dragPx = std::abs(upX - downMouseX);

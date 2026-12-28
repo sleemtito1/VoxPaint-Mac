@@ -120,6 +120,7 @@ private:
 
     int activeFilter = 0; // 0=All, 1=Fav, 2=Space, 3=Pitch, 4=Time, 5=Mod+
     std::vector<int> multiSelectedIds;
+    std::vector<std::pair<int, double>> dragGroupStarts;
     struct CopiedSettings {
         bool valid = false;
         int effectId = 0;
@@ -207,7 +208,7 @@ private:
     void clearWin32CursorSubclass();
     void buildPopupItems(PopupKind kind, int eff, const EffectParams& p);
     void applyPopupSelection(int idx);
-    void triggerDragOut();
+    void triggerDragOut(bool singlePhrase = false);
     void triggerExportToFolder();
     void triggerExportPhraseWav(int regionId);
     void resetInspectorKnobSlot(int slotId);
