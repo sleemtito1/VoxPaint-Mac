@@ -1,0 +1,2402 @@
+// src/VoxPaintEditor.cpp
+#include "VoxPaintEditor.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+namespace voxpaint {
+
+namespace {
+inline juce::Colour colRGB(uint32_t rgb, float a = 1.0f) {
+    return juce::Colour(rgb | 0xFF000000u).withAlpha(a);
+}
+inline juce::Colour colF(float r, float g, float b, float a = 1.0f) {
+    return juce::Colour::fromFloatRGBA(
+        std::clamp(r, 0.0f, 1.0f), std::clamp(g, 0.0f, 1.0f),
+        std::clamp(b, 0.0f, 1.0f), std::clamp(a, 0.0f, 1.0f));
+}
+inline void drawEllipticalRadialGlow(juce::Graphics& g, float cx, float cy, float rx, float ry,
+                                     juce::Colour inner, juce::Colour outer) {
+    if (rx <= 1.0f || ry <= 1.0f) return;
+    g.saveState();
+    g.addTransform(juce::AffineTransform::scale(1.0f, ry / rx, cx, cy));
+    juce::ColourGradient grad(inner, cx, cy, outer, cx + rx, cy, true);
+    g.setGradientFill(grad);
+    g.fillEllipse(cx - rx, cy - rx, rx * 2.0f, rx * 2.0f);
+    g.restoreState();
+}
+inline void clipRectF(juce::Graphics& g, float x, float y, float w, float h) {
+    juce::Path p; p.addRectangle(x, y, w, h); g.reduceClipRegion(p);
+}
+} // namespace
+
+VoxPaintEditor::VoxPaintEditor(VoxPaintProcessor& proc)
+    : juce::AudioProcessorEditor(&proc), processor(proc), engine(&proc.getEngine()) {
+    lastTick = std::chrono::steady_clock::now();
+    formatManager.registerBasicFormats();
+
+    logoPathPill  = buildLogoJucePath(kLogoPillFigs,  kLogoPillFigCount,  kLogoPillCmds);
+    logoPathDark  = buildLogoJucePath(kLogoDarkFigs,  kLogoDarkFigCount,  kLogoDarkCmds);
+    logoPathWhite = buildLogoJucePath(kLogoWhiteFigs, kLogoWhiteFigCount, kLogoWhiteCmds);
+
+    setWantsKeyboardFocus(true);
+    setSize(kUiWidth, kUiHeight);
+    setResizable(true, true);
+    setResizeLimits(760, 523, 1800, 1240);
+    if (auto* c = getConstrainer()) {
+        c->setFixedAspectRatio(static_cast<double>(kUiWidth) / static_cast<double>(kUiHeight));
+    }
+
+    updateLayout();
+    startTimerHz(60);
+}
+
+VoxPaintEditor::~VoxPaintEditor() {
+    stopTimer();
+}
+
+void VoxPaintEditor::resized() {
+    updateLayout();
+}
+
+void VoxPaintEditor::timerCallback() {
+    auto now = std::chrono::steady_clock::now();
+    float dtSec = std::clamp(std::chrono::duration<float>(now - lastTick).count(), 0.001f, 0.05f);
+    lastTick = now;
+    animClock += dtSec;
+
+    if (std::abs(tabTarget - tabScroll) > 0.25f) {
+        tabScroll += (tabTarget - tabScroll) * std::min(1.0f, dtSec * 14.0f);
+    } else {
+        tabScroll = tabTarget;
+    }
+    for (int i = 0; i < kNumEffects; ++i) {
+        float targetG = (i == activeEffect) ? 1.0f : (i == hoverTab ? 0.45f : 0.0f);
+        tabGlow[i] += (targetG - tabGlow[i]) * std::min(1.0f, dtSec * 12.0f);
+    }
+    if (rippleProg < 1.0f) rippleProg = std::min(1.0f, rippleProg + dtSec * 3.0f);
+    if (hitFlash > 0.0f)   hitFlash   = std::max(0.0f, hitFlash - dtSec * 3.2f);
+
+    if (engine) {
+        bool capNow = engine->isCapturing();
+        size_t curFrames = engine->getCapturedFrames();
+        if ((wasCapturing && !capNow && curFrames > 0) || (!capNow && curFrames > 0 && curFrames != lastKnownCapFrames)) {
+            viewStartSec = 0.0;
+            viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+        }
+        lastKnownCapFrames = curFrames;
+        wasCapturing = capNow;
+        if (capNow) {
+            viewDurSec = std::max(6.0, engine->getCaptureSeconds() * 1.15);
+            viewStartSec = 0.0;
+        }
+    }
+    updateLayout();
+    repaint();
+}
+
+juce::Point<float> VoxPaintEditor::toLogical(const juce::MouseEvent& e) const {
+    float w = std::max(1.0f, static_cast<float>(getWidth()));
+    float h = std::max(1.0f, static_cast<float>(getHeight()));
+    return { e.position.x * (static_cast<float>(kUiWidth) / w),
+             e.position.y * (static_cast<float>(kUiHeight) / h) };
+}
+
+void VoxPaintEditor::updateLayout() {
+    float w = static_cast<float>(kUiWidth);
+    float h = static_cast<float>(kUiHeight);
+
+    rcLogo = { 24.0f, 12.0f, 278.0f, 88.0f };
+    {
+        float sigY0 = 13.0f + kLogoVecH * (234.0f / kLogoVecW) + 4.0f;
+        rcSig = { 26.0f, sigY0, 202.0f, sigY0 + 18.0f };
+    }
+
+    float ux = w - 24.0f;
+    rcSettings  = { ux - 26.0f, 14.0f, ux, 38.0f }; ux -= 32.0f;
+    rcHelp      = { ux - 26.0f, 14.0f, ux, 38.0f }; ux -= 34.0f;
+    rcBpm       = { ux - 74.0f, 14.0f, ux, 38.0f }; ux -= 80.0f;
+    rcClear     = { ux - 78.0f, 14.0f, ux, 38.0f }; ux -= 84.0f;
+    rcRedo      = { ux - 26.0f, 14.0f, ux, 38.0f }; ux -= 30.0f;
+    rcUndo      = { ux - 26.0f, 14.0f, ux, 38.0f }; ux -= 34.0f;
+    rcBypassBtn = { ux - 52.0f, 14.0f, ux, 38.0f }; ux -= 58.0f;
+    rcVibeBtn   = { ux - 74.0f, 14.0f, ux, 38.0f }; ux -= 80.0f;
+    rcSnapBtn   = { ux - 58.0f, 14.0f, ux, 38.0f };
+
+    float tx = w - 24.0f;
+    rcDragOut = { tx - 172.0f, 48.0f, tx - 4.0f, 84.0f };
+    rcPlay    = { rcDragOut.left - 134.0f, 48.0f, rcDragOut.left - 4.0f, 84.0f };
+    rcCapture = { rcPlay.left - 136.0f, 48.0f, rcPlay.left - 4.0f, 84.0f };
+
+    rcScrollLeft  = { 22.0f, 112.0f, 48.0f, 138.0f };
+    rcScrollRight = { w - 48.0f, 112.0f, w - 22.0f, 138.0f };
+    rcCarousel    = { 56.0f, 98.0f, w - 56.0f, 154.0f };
+
+    float viewW = rcCarousel.w();
+    float gap = 10.0f;
+    float tabW = (viewW - 3.0f * gap) * 0.25f;
+    float totalTabsW = kNumEffects * tabW + (kNumEffects - 1) * gap;
+    maxTabScroll = std::max(0.0f, totalTabsW - viewW);
+    tabTarget = std::clamp(tabTarget, 0.0f, maxTabScroll);
+    tabScroll = std::clamp(tabScroll, 0.0f, maxTabScroll);
+
+    for (int i = 0; i < kNumEffects; ++i) {
+        float l = rcCarousel.left + i * (tabW + gap) - tabScroll;
+        float lift = tabGlow[i] * 1.5f;
+        rcTabs[i] = { l, rcCarousel.top - lift, l + tabW, rcCarousel.bottom - lift };
+    }
+
+    rcStage    = { 24.0f, 166.0f, w - 24.0f, h - 146.0f };
+    rcMeterBox = { rcStage.right - 104.0f, rcStage.top + 5.0f, rcStage.right - 12.0f, rcStage.top + 22.0f };
+    float zy = rcStage.bottom - 38.0f;
+    rcZoomFit = { rcStage.right - 38.0f, zy, rcStage.right - 12.0f, zy + 26.0f };
+    rcZoomIn  = { rcStage.right - 68.0f, zy, rcStage.right - 42.0f, zy + 26.0f };
+    rcZoomOut = { rcStage.right - 98.0f, zy, rcStage.right - 72.0f, zy + 26.0f };
+    float scx = rcStage.cx();
+    rcSurpriseBtn = { scx - 68.0f, rcStage.bottom - 74.0f, scx + 68.0f, rcStage.bottom - 46.0f };
+
+    rcInspector = { 24.0f, rcStage.bottom + 12.0f, w - 24.0f, h - 18.0f };
+    float iy0 = rcInspector.top;
+    rcMoreBtn = { rcInspector.left + 68.0f, iy0 + 18.0f, rcInspector.left + 128.0f, iy0 + 40.0f };
+    rcHearBtn = { rcInspector.right - 128.0f, iy0 + 18.0f, rcInspector.right - 18.0f, iy0 + 50.0f };
+    rcDupBtn  = { rcInspector.right - 128.0f, iy0 + 58.0f, rcInspector.right - 76.0f, iy0 + 90.0f };
+    rcDelBtn  = { rcInspector.right - 70.0f,  iy0 + 58.0f, rcInspector.right - 18.0f, iy0 + 90.0f };
+}
+
+int VoxPaintEditor::effectiveInspectorEffect() const {
+    if (!engine) return activeEffect;
+    int selId = engine->getSelectedRegionId();
+    PaintRegion pr;
+    if (selId >= 0 && engine->getRegionById(selId, pr)) return pr.effectId;
+    return activeEffect;
+}
+
+void VoxPaintEditor::buildInspectorSlots(int eff, const EffectParams& p) {
+    inspSlots.clear();
+    if (eff < 0 || eff >= kNumEffects) return;
+
+    float x0 = rcInspector.left + 216.0f;
+    float x1 = rcInspector.right - 144.0f;
+    float cy = rcInspector.cy() - 7.0f;
+
+    auto pushDrop = [&](int slotId, const char* label, const char* valStr, int dotCount, int dotActive) {
+        InspectorSlot s;
+        s.isDropdown = true;
+        s.slotId = slotId;
+        s.label = label;
+        s.valueStr = valStr;
+        s.dotCount = dotCount;
+        s.dotActive = dotActive;
+        inspSlots.push_back(s);
+    };
+    auto pushKnob = [&](int slotId, const char* label, float val) {
+        InspectorSlot s;
+        s.isDropdown = false;
+        s.slotId = slotId;
+        s.label = label;
+        s.normVal = std::clamp(val, 0.0f, 1.0f);
+        inspSlots.push_back(s);
+    };
+
+    switch (eff) {
+        case kBackverb:
+            pushDrop(0, "Length",  kBackverbLens[std::clamp(p.dropA, 0, 3)].label, 4, std::clamp(p.dropA, 0, 3));
+            pushKnob(0, "Size",    p.knob1);
+            pushKnob(1, "Tone",    p.knob2);
+            pushDrop(1, "Tremolo", kTremoloRates[std::clamp(p.dropB, 0, 12)].label, 0, 0);
+            pushKnob(4, "Level",   p.level);
+            break;
+        case kStutterVox:
+            pushDrop(0, "Repeats", kStutterRepeats[std::clamp(p.dropA, 0, 4)].label, 5, std::clamp(p.dropA, 0, 4));
+            pushDrop(1, "Rate",    kStutterRates[std::clamp(p.dropB, 0, 5)].label,   6, std::clamp(p.dropB, 0, 5));
+            pushKnob(0, "Fade in", p.knob1);
+            pushKnob(1, "Pan",     p.knob2);
+            pushKnob(2, "Reverb",  p.knob3);
+            pushKnob(4, "Level",   p.level);
+            break;
+        case kThrowVox:
+            pushDrop(0, "Time",     kThrowTimes[std::clamp(p.dropA, 0, 6)].label, 7, std::clamp(p.dropA, 0, 6));
+            pushKnob(0, "Feedback", p.knob1);
+            pushKnob(1, "Tone",     p.knob2);
+            pushKnob(2, "Delay",    p.knob3);
+            pushKnob(3, "Reverb",   p.knob4);
+            pushKnob(4, "Level",    p.level);
+            break;
+        case kDeepVox:
+            pushKnob(0, "Pitch",  p.knob1);
+            pushKnob(1, "Throat", p.knob2);
+            pushKnob(2, "Grit",   p.knob3);
+            pushKnob(3, "Space",  p.knob4);
+            pushKnob(4, "Level",  p.level);
+            break;
+        case kHighVox:
+            pushKnob(0, "Voice",  p.knob1);
+            pushKnob(1, "Width",  p.knob2);
+            pushKnob(2, "Air",    p.knob3);
+            pushKnob(3, "Reverb", p.knob4);
+            pushKnob(4, "Level",  p.level);
+            break;
+        case kTapeStop:
+            pushDrop(0, "Speed",  kTapeLens[std::clamp(p.dropA, 0, 3)].label, 4, std::clamp(p.dropA, 0, 3));
+            pushKnob(0, "Curve",  p.knob1);
+            pushKnob(1, "Tone",   p.knob2);
+            pushKnob(2, "Wobble", p.knob3);
+            pushKnob(4, "Level",  p.level);
+            break;
+        case kDoubler:
+            pushKnob(0, "Width",  p.knob1);
+            pushKnob(1, "Detune", p.knob2);
+            pushKnob(2, "Tone",   p.knob3);
+            pushKnob(3, "Space",  p.knob4);
+            pushKnob(4, "Level",  p.level);
+            break;
+        case kPhone:
+            pushKnob(0, "Tone",   p.knob1);
+            pushKnob(1, "Drive",  p.knob2);
+            pushKnob(2, "Crush",  p.knob3);
+            pushKnob(3, "Room",   p.knob4);
+            pushKnob(4, "Level",  p.level);
+            break;
+        case kChop:
+            pushDrop(0, "Pattern", kChopPatterns[std::clamp(p.dropA, 0, 3)].label, 4, std::clamp(p.dropA, 0, 3));
+            pushDrop(1, "Rate",    kChopRates[std::clamp(p.dropB, 0, 4)].label,    5, std::clamp(p.dropB, 0, 4));
+            pushKnob(0, "Depth",   p.knob1);
+            pushKnob(1, "Smooth",  p.knob2);
+            pushKnob(2, "Space",   p.knob3);
+            pushKnob(4, "Level",   p.level);
+            break;
+        case kRise:
+            pushDrop(0, "Climb",   kRisePitches[std::clamp(p.dropA, 0, 2)].label,  3, std::clamp(p.dropA, 0, 2));
+            pushKnob(0, "Curve",   p.knob1);
+            pushKnob(1, "Swell",   p.knob2);
+            pushKnob(2, "Tone",    p.knob3);
+            pushKnob(4, "Level",   p.level);
+            break;
+        case kFreeze:
+            pushKnob(0, "Grain",   p.knob1);
+            pushKnob(1, "Drift",   p.knob2);
+            pushKnob(2, "Shimmer", p.knob3);
+            pushKnob(3, "Air",     p.knob4);
+            pushKnob(4, "Level",   p.level);
+            break;
+        case kWarp:
+            pushDrop(0, "Mode",    kWarpModes[std::clamp(p.dropA, 0, 2)].label,    3, std::clamp(p.dropA, 0, 2));
+            pushKnob(0, "Amount",  p.knob1);
+            pushKnob(1, "Rate",    p.knob2);
+            pushKnob(2, "Space",   p.knob3);
+            pushKnob(4, "Level",   p.level);
+            break;
+        case kPanning:
+            pushDrop(0, "Mode",    kPanModes[std::clamp(p.dropA, 0, 3)].label,     4, std::clamp(p.dropA, 0, 3));
+            pushDrop(1, "Rate",    kPanRates[std::clamp(p.dropB, 0, 4)].label,     5, std::clamp(p.dropB, 0, 4));
+            pushKnob(0, "Width",   p.knob1);
+            pushKnob(1, "Smooth",  p.knob2);
+            pushKnob(2, "Haas",    p.knob3);
+            pushKnob(4, "Level",   p.level);
+            break;
+        case kPrism:
+            pushDrop(0, "Chord",   kPrismChords[std::clamp(p.dropA, 0, 3)].label,  4, std::clamp(p.dropA, 0, 3));
+            pushKnob(0, "Mix",     p.knob1);
+            pushKnob(1, "Width",   p.knob2);
+            pushKnob(2, "Air",     p.knob3);
+            pushKnob(4, "Level",   p.level);
+            break;
+    }
+
+    int n = static_cast<int>(inspSlots.size());
+    if (n <= 0) return;
+    float step = (x1 - x0) / static_cast<float>(n);
+    for (int i = 0; i < n; ++i) {
+        float cx = x0 + step * (i + 0.5f);
+        if (inspSlots[i].isDropdown) {
+            float pw = std::min(74.0f, step - 6.0f);
+            inspSlots[i].rc = { cx - pw * 0.5f, cy - 16.0f, cx + pw * 0.5f, cy + 12.0f };
+        } else {
+            inspSlots[i].rc = { cx - 20.0f, cy - 20.0f, cx + 20.0f, cy + 20.0f };
+        }
+    }
+}
+
+float VoxPaintEditor::getKnobValue(const EffectParams& p, int k) {
+    switch (k) {
+        case 0: return p.knob1;
+        case 1: return p.knob2;
+        case 2: return p.knob3;
+        case 3: return p.knob4;
+        default: return p.level;
+    }
+}
+
+void VoxPaintEditor::setKnobValue(EffectParams& p, int k, float v) {
+    v = std::clamp(v, 0.0f, 1.0f);
+    switch (k) {
+        case 0: p.knob1 = v; break;
+        case 1: p.knob2 = v; break;
+        case 2: p.knob3 = v; break;
+        case 3: p.knob4 = v; break;
+        default: p.level = v; break;
+    }
+}
+
+double VoxPaintEditor::xToSec(float x) const {
+    float pad = 14.0f;
+    float usableW = std::max(10.0f, rcStage.w() - pad * 2.0f);
+    float t = std::clamp((x - (rcStage.left + pad)) / usableW, 0.0f, 1.0f);
+    return viewStartSec + t * viewDurSec;
+}
+
+float VoxPaintEditor::secToX(double s) const {
+    float pad = 14.0f;
+    float usableW = std::max(10.0f, rcStage.w() - pad * 2.0f);
+    return rcStage.left + pad + static_cast<float>((s - viewStartSec) / viewDurSec) * usableW;
+}
+
+void VoxPaintEditor::drawTextFit(juce::Graphics& g, const juce::String& text, const RectF& r,
+                                 float fontPx, bool bold, juce::Colour col, juce::Justification just) {
+    juce::FontOptions opts(fontPx);
+    if (bold) opts = opts.withStyle("Bold");
+    g.setFont(juce::Font(opts));
+    g.setColour(col);
+    g.drawText(text, r.j(), just, true);
+}
+
+void VoxPaintEditor::spawnDust(float x, float y, uint32_t rgb, float scale) {
+    if (particles.size() > 140) return;
+    UiParticle p{};
+    p.x = x + ((std::rand() % 200) / 100.0f - 1.0f) * 8.0f;
+    p.y = y + ((std::rand() % 200) / 100.0f - 1.0f) * scale * 0.45f;
+    p.vx = ((std::rand() % 200) / 100.0f - 1.0f) * 18.0f;
+    p.vy = -12.0f - (std::rand() % 100) * 0.25f;
+    p.size = 1.6f + (std::rand() % 100) * 0.025f;
+    p.life = 0.0f;
+    p.maxLife = 0.55f + (std::rand() % 100) * 0.004f;
+    p.colRGB = rgb;
+    p.isSplash = false;
+    particles.push_back(p);
+}
+
+void VoxPaintEditor::spawnSplash(float x, float y, uint32_t rgb, float scale, int n) {
+    for (int i = 0; i < n && particles.size() < 160; ++i) {
+        float ang = (static_cast<float>(i) / std::max(1, n)) * 6.28318f + (std::rand() % 100) * 0.02f;
+        float spd = 28.0f + (std::rand() % 100) * 0.55f;
+        UiParticle p{};
+        p.x = x;
+        p.y = y + ((std::rand() % 200) / 100.0f - 1.0f) * scale * 0.35f;
+        p.vx = std::cos(ang) * spd;
+        p.vy = std::sin(ang) * spd;
+        p.size = 2.0f + (std::rand() % 100) * 0.025f;
+        p.life = 0.0f;
+        p.maxLife = 0.42f + (std::rand() % 100) * 0.003f;
+        p.colRGB = rgb;
+        p.isSplash = true;
+        particles.push_back(p);
+    }
+}
+
+void VoxPaintEditor::updateAndDrawParticles(juce::Graphics& g, float dtSec) {
+    for (size_t i = 0; i < particles.size();) {
+        auto& p = particles[i];
+        p.life += dtSec;
+        if (p.life >= p.maxLife) {
+            particles[i] = particles.back();
+            particles.pop_back();
+            continue;
+        }
+        p.x += p.vx * dtSec;
+        p.y += p.vy * dtSec;
+        if (p.isSplash) {
+            p.vx *= (1.0f - dtSec * 3.5f);
+            p.vy *= (1.0f - dtSec * 3.5f);
+        }
+        float a = std::pow(1.0f - (p.life / p.maxLife), 1.4f);
+        g.setColour(colRGB(p.colRGB, 0.25f * a));
+        g.fillEllipse(p.x - p.size * 2.2f, p.y - p.size * 2.2f, p.size * 4.4f, p.size * 4.4f);
+        g.setColour(colRGB(p.colRGB, 0.92f * a));
+        g.fillEllipse(p.x - p.size, p.y - p.size, p.size * 2.0f, p.size * 2.0f);
+        ++i;
+    }
+}
+
+void VoxPaintEditor::renderBackdrop(juce::Graphics& g, float timeSec, uint32_t activeColRGB, float activeTabCx, bool capNow) {
+    const int bw = kUiWidth / 2;
+    const int bh = kUiHeight / 2;
+    if (!bgImage.isValid() || bgImage.getWidth() != bw || bgImage.getHeight() != bh) {
+        bgImage = juce::Image(juce::Image::ARGB, bw, bh, false);
+    }
+
+    float ar = ((activeColRGB >> 16) & 0xFF) / 255.0f;
+    float ag = ((activeColRGB >> 8) & 0xFF) / 255.0f;
+    float ab = (activeColRGB & 0xFF) / 255.0f;
+    float w = static_cast<float>(kUiWidth), h = static_cast<float>(kUiHeight);
+    float cx = w * 0.5f, cy = h * 0.5f;
+    float stageCy = rcStage.cy();
+    float shimmerPos = std::fmod(timeSec * 0.14f, 1.8f) - 0.4f;
+
+    juce::Image::BitmapData bd(bgImage, juce::Image::BitmapData::writeOnly);
+    for (int y = 0; y < bh; ++y) {
+        float py = y * 2.0f + 1.0f;
+        for (int x = 0; x < bw; ++x) {
+            float px = x * 2.0f + 1.0f;
+            float dx = px - cx, dy = py - cy;
+            float vn = std::clamp(1.0f - (dx * dx / (cx * cx * 1.45f) + dy * dy / (cy * cy * 1.6f)) * 0.52f, 0.0f, 1.0f);
+            float r = 0.030f + 0.038f * vn;
+            float gg = 0.020f + 0.022f * vn;
+            float b = 0.064f + 0.074f * vn;
+
+            float ux = (px - cx) / (w * 0.42f);
+            float uy = (py - h * 0.18f) / (h * 0.30f);
+            float dome = std::exp(-(ux * ux + uy * uy));
+            r += 0.075f * dome; gg += 0.032f * dome; b += 0.160f * dome;
+
+            if (activeTabCx > 0.0f) {
+                float ax = (px - activeTabCx) / 210.0f;
+                float ay = (py - 145.0f) / 135.0f;
+                float pool = std::exp(-(ax * ax + ay * ay)) * 0.13f;
+                r += ar * pool; gg += ag * pool; b += ab * pool;
+            }
+
+            float sx = (px - cx) / (w * 0.46f);
+            float sy = (py - stageCy) / 150.0f;
+            float stGlow = std::exp(-(sx * sx + sy * sy));
+            if (capNow) {
+                r += 0.18f * stGlow; gg += 0.03f * stGlow; b += 0.05f * stGlow;
+            } else {
+                r += 0.042f * stGlow; gg += 0.018f * stGlow; b += 0.098f * stGlow;
+            }
+
+            float diag = (px / w) * 0.72f + (py / h) * 0.28f - shimmerPos;
+            float sBand = std::exp(-diag * diag * 38.0f) * 0.028f;
+            r += sBand * 0.90f; gg += sBand * 0.85f; b += sBand;
+
+            bd.setPixelColour(x, y, juce::Colour::fromFloatRGBA(
+                std::clamp(r, 0.0f, 1.0f), std::clamp(gg, 0.0f, 1.0f),
+                std::clamp(b, 0.0f, 1.0f), 1.0f));
+        }
+    }
+    g.drawImage(bgImage, juce::Rectangle<float>(0.0f, 0.0f, w, h));
+}
+
+void VoxPaintEditor::drawAcrylicKey3D(juce::Graphics& g, const RectF& rIn, float radius, uint32_t tintRGB,
+                                      bool isActive, bool isHovered, bool isPressed, float glassOpacity) {
+    if (rIn.w() < 2.0f || rIn.h() < 2.0f) return;
+    float pressDy = isPressed ? 0.8f : 0.0f;
+    RectF r = rIn.shifted(0.0f, pressDy);
+    float tr = ((tintRGB >> 16) & 0xFF) / 255.0f;
+    float tg = ((tintRGB >> 8) & 0xFF)  / 255.0f;
+    float tb = (tintRGB & 0xFF)         / 255.0f;
+
+    g.setColour(colF(0.008f, 0.004f, 0.020f, 0.34f));
+    g.fillRoundedRectangle(r.left + 0.5f, r.top + 1.5f, r.w(), r.h() + 1.0f, radius + 0.5f);
+
+    if (isActive) {
+        g.setColour(colRGB(tintRGB, 0.14f));
+        g.fillRoundedRectangle(r.left - 3.0f, r.top - 2.0f, r.w() + 6.0f, r.h() + 5.0f, radius + 3.0f);
+    }
+
+    float baseMix = isActive ? 0.96f : (isHovered ? 0.21f : 0.11f);
+    juce::Colour cTop = colF(0.055f + tr * (baseMix + 0.04f) + (isActive ? 0.04f : 0.008f),
+                             0.040f + tg * (baseMix + 0.04f) + (isActive ? 0.04f : 0.008f),
+                             0.102f + tb * (baseMix + 0.04f) + (isActive ? 0.04f : 0.010f), glassOpacity);
+    juce::Colour cBot = colF(0.042f + tr * (baseMix * 0.88f),
+                             0.030f + tg * (baseMix * 0.88f),
+                             0.082f + tb * (baseMix * 0.88f), glassOpacity);
+
+    juce::ColourGradient grad(cTop, r.left, r.top, cBot, r.left, r.bottom, false);
+    g.setGradientFill(grad);
+    g.fillRoundedRectangle(r.j(), radius);
+
+    g.setColour(colRGB(tintRGB, isActive ? 0.86f : (isHovered ? 0.65f : 0.34f)));
+    g.drawRoundedRectangle(r.j(), radius, 1.0f);
+}
+
+void VoxPaintEditor::drawEffectCard(juce::Graphics& g, int i, const RectF& r, bool isSel, bool isHov) {
+    drawAcrylicKey3D(g, r, 14.0f, kEffectMeta[i].colorRGB, isSel, isHov, false, isSel ? 0.98f : 0.92f);
+}
+
+void VoxPaintEditor::drawEffectIcon(juce::Graphics& g, int eff, float cx, float cy, float sz, juce::Colour col) {
+    g.setColour(col);
+    float s = sz * 0.5f;
+    switch (eff) {
+        case kBackverb: {
+            juce::Path p;
+            p.startNewSubPath(cx - s * 0.80f, cy);
+            p.cubicTo(cx - s * 0.12f, cy - s * 0.08f, cx + s * 0.35f, cy - s * 0.35f, cx + s * 0.72f, cy - s * 0.78f);
+            p.lineTo(cx + s * 0.72f, cy + s * 0.78f);
+            p.cubicTo(cx + s * 0.35f, cy + s * 0.35f, cx - s * 0.12f, cy + s * 0.08f, cx - s * 0.80f, cy);
+            p.closeSubPath();
+            g.fillPath(p);
+            break;
+        }
+        case kStutterVox: {
+            const float xOff[4] = { -0.58f, -0.22f, 0.14f, 0.54f };
+            const float hRat[4] = { 0.42f, 0.42f, 0.42f, 0.74f };
+            for (int k = 0; k < 4; ++k) {
+                float bx = cx + s * xOff[k];
+                float bh = s * hRat[k];
+                g.fillRoundedRectangle(bx - 1.5f, cy - bh, 3.0f, bh * 2.0f, 1.2f);
+            }
+            break;
+        }
+        case kThrowVox: {
+            g.drawEllipse(cx - s * 0.76f, cy - s * 0.32f, s * 0.64f, s * 0.64f, 2.0f);
+            g.drawEllipse(cx - s * 0.05f, cy - s * 0.19f, s * 0.38f, s * 0.38f, 1.7f);
+            g.fillEllipse(cx + s * 0.47f, cy - s * 0.13f, s * 0.26f, s * 0.26f);
+            break;
+        }
+        case kDeepVox: {
+            juce::Path p;
+            p.startNewSubPath(cx - s * 0.26f, cy - s * 0.76f);
+            p.lineTo(cx + s * 0.26f, cy - s * 0.76f);
+            p.lineTo(cx + s * 0.26f, cy + s * 0.08f);
+            p.lineTo(cx + s * 0.68f, cy + s * 0.08f);
+            p.lineTo(cx, cy + s * 0.80f);
+            p.lineTo(cx - s * 0.68f, cy + s * 0.08f);
+            p.lineTo(cx - s * 0.26f, cy + s * 0.08f);
+            p.closeSubPath();
+            g.fillPath(p);
+            break;
+        }
+        case kHighVox: {
+            juce::Path p;
+            p.startNewSubPath(cx, cy - s * 0.80f);
+            p.lineTo(cx + s * 0.68f, cy - s * 0.08f);
+            p.lineTo(cx + s * 0.26f, cy - s * 0.08f);
+            p.lineTo(cx + s * 0.26f, cy + s * 0.76f);
+            p.lineTo(cx - s * 0.26f, cy + s * 0.76f);
+            p.lineTo(cx - s * 0.26f, cy - s * 0.08f);
+            p.lineTo(cx - s * 0.68f, cy - s * 0.08f);
+            p.closeSubPath();
+            g.fillPath(p);
+            break;
+        }
+        case kTapeStop: {
+            g.drawRoundedRectangle(cx - s * 0.82f, cy - s * 0.56f, s * 1.64f, s * 1.12f, 2.5f, 1.8f);
+            g.drawEllipse(cx - s * 0.53f, cy - s * 0.24f, s * 0.38f, s * 0.38f, 1.5f);
+            g.drawEllipse(cx + s * 0.15f, cy - s * 0.24f, s * 0.38f, s * 0.38f, 1.5f);
+            g.drawLine(cx - s * 0.42f, cy + s * 0.34f, cx + s * 0.42f, cy + s * 0.34f, 1.5f);
+            break;
+        }
+        case kDoubler: {
+            g.drawEllipse(cx - s * 0.70f, cy - s * 0.46f, s * 0.92f, s * 0.92f, 1.9f);
+            g.drawEllipse(cx - s * 0.22f, cy - s * 0.46f, s * 0.92f, s * 0.92f, 1.9f);
+            break;
+        }
+        case kPhone: {
+            g.drawRoundedRectangle(cx - s * 0.65f, cy - s * 0.42f, s * 1.30f, s * 0.84f, 3.2f, 1.8f);
+            g.drawLine(cx - s * 0.36f, cy - s * 0.14f, cx + s * 0.36f, cy - s * 0.14f, 1.6f);
+            g.fillEllipse(cx - s * 0.28f - 1.3f, cy + s * 0.18f - 1.3f, 2.6f, 2.6f);
+            g.fillEllipse(cx - 1.3f,             cy + s * 0.18f - 1.3f, 2.6f, 2.6f);
+            g.fillEllipse(cx + s * 0.28f - 1.3f, cy + s * 0.18f - 1.3f, 2.6f, 2.6f);
+            break;
+        }
+        case kChop: {
+            const float xOff[4] = { -0.58f, -0.20f, 0.20f, 0.58f };
+            for (int k = 0; k < 4; ++k) {
+                float bx = cx + s * xOff[k];
+                float bh = (k % 2 == 0) ? s * 0.72f : s * 0.30f;
+                g.fillRoundedRectangle(bx - 1.5f, cy - bh, 3.0f, bh * 2.0f, 1.2f);
+            }
+            break;
+        }
+        case kRise: {
+            g.drawLine(cx - s * 0.68f, cy + s * 0.52f, cx + s * 0.58f, cy - s * 0.58f, 2.0f);
+            g.drawLine(cx + s * 0.12f, cy - s * 0.58f, cx + s * 0.62f, cy - s * 0.62f, 2.0f);
+            g.drawLine(cx + s * 0.62f, cy - s * 0.62f, cx + s * 0.56f, cy - s * 0.12f, 2.0f);
+            break;
+        }
+        case kFreeze: {
+            for (int k = 0; k < 3; ++k) {
+                float a = k * static_cast<float>(kPi) / 3.0f;
+                g.drawLine(cx - std::cos(a) * s * 0.72f, cy - std::sin(a) * s * 0.72f,
+                           cx + std::cos(a) * s * 0.72f, cy + std::sin(a) * s * 0.72f, 1.6f);
+            }
+            g.fillEllipse(cx - s * 0.22f, cy - s * 0.22f, s * 0.44f, s * 0.44f);
+            break;
+        }
+        case kWarp: {
+            juce::Path p;
+            p.startNewSubPath(cx - s * 0.78f, cy);
+            p.cubicTo(cx - s * 0.40f, cy - s * 0.90f, cx - s * 0.10f, cy + s * 0.90f, cx, cy);
+            p.cubicTo(cx + s * 0.10f, cy - s * 0.90f, cx + s * 0.40f, cy + s * 0.90f, cx + s * 0.78f, cy);
+            g.strokePath(p, juce::PathStrokeType(2.0f));
+            break;
+        }
+        case kPanning: {
+            g.drawLine(cx - s * 0.72f, cy, cx + s * 0.72f, cy, 1.8f);
+            g.drawLine(cx - s * 0.42f, cy - s * 0.34f, cx - s * 0.76f, cy, 1.8f);
+            g.drawLine(cx - s * 0.42f, cy + s * 0.34f, cx - s * 0.76f, cy, 1.8f);
+            g.drawLine(cx + s * 0.42f, cy - s * 0.34f, cx + s * 0.76f, cy, 1.8f);
+            g.drawLine(cx + s * 0.42f, cy + s * 0.34f, cx + s * 0.76f, cy, 1.8f);
+            g.fillEllipse(cx - s * 0.22f, cy - s * 0.22f, s * 0.44f, s * 0.44f);
+            break;
+        }
+        case kPrism: {
+            juce::Path p;
+            p.startNewSubPath(cx, cy - s * 0.78f);
+            p.lineTo(cx + s * 0.64f, cy);
+            p.lineTo(cx, cy + s * 0.78f);
+            p.lineTo(cx - s * 0.64f, cy);
+            p.closeSubPath();
+            g.strokePath(p, juce::PathStrokeType(1.8f));
+            g.fillEllipse(cx - s * 0.19f, cy - s * 0.19f, s * 0.38f, s * 0.38f);
+            break;
+        }
+    }
+}
+
+void VoxPaintEditor::drawPaintbrush(juce::Graphics& g, float bx, float by, uint32_t rgb) {
+    g.saveState();
+    g.addTransform(juce::AffineTransform::rotation(-38.0f * static_cast<float>(kPi) / 180.0f, bx, by));
+    g.setColour(colF(0.96f, 0.96f, 0.99f, 1.0f));
+    g.fillRoundedRectangle(bx + 6.0f, by - 2.6f, 22.0f, 5.2f, 2.6f);
+    g.setColour(colF(0.28f, 0.26f, 0.38f, 1.0f));
+    g.fillRect(bx + 3.0f, by - 2.2f, 4.5f, 4.4f);
+    juce::Path tip;
+    tip.startNewSubPath(bx - 5.5f, by + 0.5f);
+    tip.cubicTo(bx - 1.5f, by - 4.0f, bx + 2.5f, by - 3.6f, bx + 3.2f, by);
+    tip.cubicTo(bx + 2.5f, by + 3.6f, bx - 2.0f, by + 3.6f, bx - 5.5f, by + 0.5f);
+    tip.closeSubPath();
+    g.setColour(colRGB(rgb, 1.0f));
+    g.fillPath(tip);
+    g.restoreState();
+}
+
+void VoxPaintEditor::drawKnob(juce::Graphics& g, const InspectorSlot& slot, uint32_t accentRGB) {
+    float cx = slot.rc.cx();
+    float cy = slot.rc.cy();
+    float rad = 18.0f;
+
+    g.setColour(colF(0.015f, 0.010f, 0.036f, 0.96f));
+    g.fillEllipse(cx - (rad + 2.6f), cy + 2.8f - (rad + 2.6f), (rad + 2.6f) * 2.0f, (rad + 2.6f) * 2.0f);
+    g.setColour(colF(0.24f, 0.21f, 0.38f, 0.78f));
+    g.drawEllipse(cx - (rad + 0.5f), cy - (rad + 0.5f), (rad + 0.5f) * 2.0f, (rad + 0.5f) * 2.0f, 2.0f);
+    g.setColour(colF(0.045f, 0.032f, 0.095f, 0.95f));
+    g.fillEllipse(cx - (rad - 2.0f), cy + 2.2f - (rad - 2.0f), (rad - 2.0f) * 2.0f, (rad - 2.0f) * 2.0f);
+
+    juce::ColourGradient capGrad(colF(0.20f, 0.16f, 0.32f, 1.0f), cx - 2.5f, cy - 4.0f,
+                                 colF(0.038f, 0.026f, 0.075f, 1.0f), cx + rad, cy + rad, true);
+    capGrad.addColour(0.60, colF(0.085f, 0.064f, 0.155f, 1.0f));
+    g.setGradientFill(capGrad);
+    g.fillEllipse(cx - (rad - 2.4f), cy - 0.5f - (rad - 2.4f), (rad - 2.4f) * 2.0f, (rad - 2.4f) * 2.0f);
+
+    g.setColour(colF(1.0f, 1.0f, 1.0f, 0.10f));
+    g.drawEllipse(cx - (rad - 2.5f), cy - 0.5f - (rad - 2.5f), (rad - 2.5f) * 2.0f, (rad - 2.5f) * 2.0f, 0.9f);
+
+    float startDeg = 135.0f;
+    float sweepDeg = 270.0f * std::clamp(slot.normVal, 0.0f, 1.0f);
+    if (sweepDeg > 2.0f) {
+        // Map degree convention matching Direct2D: 0 = +X, 90 = +Y -> JUCE uses 0 = 12 o'clock (+90 deg shift)
+        float jStart = (startDeg + 90.0f) * static_cast<float>(kPi) / 180.0f;
+        float jEnd   = (startDeg + sweepDeg + 90.0f) * static_cast<float>(kPi) / 180.0f;
+        juce::Path arc;
+        arc.addCentredArc(cx, cy, rad + 0.5f, rad + 0.5f, 0.0f, jStart, jEnd, true);
+        g.setColour(colRGB(accentRGB, 0.30f));
+        g.strokePath(arc, juce::PathStrokeType(6.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(colRGB(accentRGB, 0.98f));
+        g.strokePath(arc, juce::PathStrokeType(2.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
+    float ang = (startDeg + sweepDeg) * static_cast<float>(kPi) / 180.0f;
+    g.setColour(colF(1.0f, 1.0f, 1.0f, 0.98f));
+    g.drawLine(cx + std::cos(ang) * 4.5f, cy - 0.5f + std::sin(ang) * 4.5f,
+               cx + std::cos(ang) * (rad - 4.2f), cy - 0.5f + std::sin(ang) * (rad - 4.2f), 2.0f);
+    g.fillEllipse(cx + std::cos(ang) * (rad + 0.5f) - 2.3f, cy + std::sin(ang) * (rad + 0.5f) - 2.3f, 4.6f, 4.6f);
+
+    drawTextFit(g, slot.label, { cx - 34.0f, cy + rad + 5.0f, cx + 34.0f, cy + rad + 21.0f },
+                10.5f, true, colF(0.78f, 0.76f, 0.90f, 1.0f));
+}
+
+void VoxPaintEditor::drawDropdownPill(juce::Graphics& g, const InspectorSlot& slot, uint32_t accentRGB) {
+    drawAcrylicKey3D(g, slot.rc, 8.0f, accentRGB, false, false, false, 0.94f);
+    drawTextFit(g, slot.valueStr + "  v", slot.rc, 10.5f, true, colF(0.96f, 0.96f, 1.0f, 1.0f));
+    float cx = slot.rc.cx();
+    if (slot.dotCount > 0) {
+        float dotY = slot.rc.bottom + 7.5f;
+        float span = (slot.dotCount - 1) * 7.0f;
+        float dx0 = cx - span * 0.5f;
+        for (int d = 0; d < slot.dotCount; ++d) {
+            float dr = (d == slot.dotActive) ? 2.2f : 1.5f;
+            g.setColour((d == slot.dotActive) ? colRGB(accentRGB, 1.0f) : colF(0.32f, 0.29f, 0.45f, 0.8f));
+            g.fillEllipse(dx0 + d * 7.0f - dr, dotY - dr, dr * 2.0f, dr * 2.0f);
+        }
+    }
+    drawTextFit(g, slot.label, { cx - 34.0f, slot.rc.bottom + 12.0f, cx + 34.0f, slot.rc.bottom + 28.0f },
+                10.5f, true, colF(0.74f, 0.72f, 0.86f, 1.0f));
+}
+
+juce::Path VoxPaintEditor::buildWavePath(const std::vector<float>& rawPeaks, float midY, float maxAmp,
+                                         float minAmpPx, float animTime, float animDepth,
+                                         float playheadFrac, bool isPlaying, bool contourLift) const {
+    juce::Path pg;
+    if (rawPeaks.empty()) return pg;
+    int n = static_cast<int>(rawPeaks.size());
+    std::vector<float> smooth(n, 0.0f);
+    for (int i = 0; i < n; ++i) {
+        float s = 0.0f, wsum = 0.0f;
+        for (int k = -2; k <= 2; ++k) {
+            int j = std::clamp(i + k, 0, n - 1);
+            float w = (k == 0) ? 4.0f : (std::abs(k) == 1 ? 2.4f : 0.9f);
+            s += rawPeaks[j] * w;
+            wsum += w;
+        }
+        float base = s / wsum;
+        if (contourLift && base > 0.004f) base = std::pow(base, 0.80f);
+        if (animDepth > 0.0001f) {
+            float xFrac = static_cast<float>(i) / static_cast<float>(std::max(1, n - 1));
+            float w1 = std::sin(animTime * 3.4f - xFrac * 12.5f);
+            float w2 = std::cos(animTime * 5.2f + xFrac * 21.0f);
+            float w3 = std::sin(animTime * 8.4f - xFrac * 34.0f);
+            float mod = 0.58f * w1 + 0.28f * w2 + 0.14f * w3;
+            if (base > 0.012f) {
+                base *= (1.0f + animDepth * mod);
+                base += animDepth * 0.042f * (0.5f + 0.5f * w1);
+            } else {
+                base += animDepth * 0.018f * (0.5f + 0.5f * std::sin(animTime * 2.8f - xFrac * 10.0f));
+            }
+            if (isPlaying && playheadFrac >= 0.0f) {
+                float dist = (xFrac - playheadFrac);
+                float pulse = std::exp(-dist * dist * 120.0f);
+                base *= (1.0f + pulse * (0.20f + 0.08f * std::sin(animTime * 15.0f)));
+            }
+        }
+        smooth[i] = std::clamp(base, 0.0f, 1.12f);
+    }
+
+    float x0 = rcStage.left + 14.0f;
+    float span = rcStage.w() - 28.0f;
+    auto ptTop = [&](int idx) -> juce::Point<float> {
+        int i = std::clamp(idx, 0, n - 1);
+        float x = x0 + (static_cast<float>(i) / std::max(1, n - 1)) * span;
+        float y = midY - std::max(minAmpPx, smooth[i] * maxAmp);
+        return { x, y };
+    };
+    auto ptBot = [&](int idx) -> juce::Point<float> {
+        int i = std::clamp(idx, 0, n - 1);
+        float x = x0 + (static_cast<float>(i) / std::max(1, n - 1)) * span;
+        float y = midY + std::max(minAmpPx, smooth[i] * maxAmp);
+        return { x, y };
+    };
+
+    pg.startNewSubPath(ptTop(0));
+    for (int i = 0; i < n - 1; ++i) {
+        auto p0 = ptTop(i - 1), p1 = ptTop(i), p2 = ptTop(i + 1), p3 = ptTop(i + 2);
+        pg.cubicTo(p1.x + (p2.x - p0.x) / 6.0f, p1.y + (p2.y - p0.y) / 6.0f,
+                   p2.x - (p3.x - p1.x) / 6.0f, p2.y - (p3.y - p1.y) / 6.0f, p2.x, p2.y);
+    }
+    pg.lineTo(ptBot(n - 1));
+    for (int i = n - 1; i > 0; --i) {
+        auto p0 = ptBot(i + 1), p1 = ptBot(i), p2 = ptBot(i - 1), p3 = ptBot(i - 2);
+        pg.cubicTo(p1.x + (p2.x - p0.x) / 6.0f, p1.y + (p2.y - p0.y) / 6.0f,
+                   p2.x - (p3.x - p1.x) / 6.0f, p2.y - (p3.y - p1.y) / 6.0f, p2.x, p2.y);
+    }
+    pg.closeSubPath();
+    return pg;
+}
+
+void VoxPaintEditor::fillWaveGradient(juce::Graphics& g, const juce::Path& path, float midY, float maxAmp,
+                                      juce::Colour cCrest, juce::Colour cMid, juce::Colour cCore) const {
+    if (path.isEmpty()) return;
+    juce::ColourGradient grad(cCrest, 0.0f, midY - maxAmp, cCrest, 0.0f, midY + maxAmp, false);
+    grad.addColour(0.28, cMid);
+    grad.addColour(0.50, cCore);
+    grad.addColour(0.72, cMid);
+    g.setGradientFill(grad);
+    g.fillPath(path);
+}
+
+void VoxPaintEditor::fillFeatheredRegion(juce::Graphics& g, const juce::Path& wavePath, float x0, float x1,
+                                         float topY, float botY, const std::vector<uint32_t>& cols,
+                                         float midY, float maxAmp, float t, float alpha) const {
+    if (wavePath.isEmpty() || cols.empty() || x1 <= x0 + 1.0f) return;
+    const float FEATHER = std::min(12.0f, (x1 - x0) * 0.24f);
+    float mx0 = x0 - FEATHER * 0.5f, mx1 = x1 + FEATHER * 0.5f;
+
+    drawEllipticalRadialGlow(g, 0.5f * (mx0 + mx1), midY,
+                             std::max(36.0f, (mx1 - mx0) * 0.65f), std::max(40.0f, maxAmp * 1.18f),
+                             colRGB(cols[0], 0.22f), colRGB(cols.back(), 0.0f));
+
+    auto drawVertStrip = [&](float sx0, float sx1, float strAlpha) {
+        if (sx1 <= sx0 || strAlpha <= 0.005f) return;
+        g.saveState();
+        clipRectF(g, sx0, topY, sx1 - sx0, botY - topY);
+        if (cols.size() == 1) {
+            uint32_t c = cols[0];
+            juce::Colour cCore = colF(((c >> 16) & 0xFF) / 255.0f * 0.72f + 0.34f,
+                                      ((c >> 8) & 0xFF)  / 255.0f * 0.72f + 0.34f,
+                                      (c & 0xFF)         / 255.0f * 0.72f + 0.34f, strAlpha);
+            fillWaveGradient(g, wavePath, midY, maxAmp,
+                             colRGB(c, 0.56f * strAlpha), colRGB(c, 0.88f * strAlpha), cCore);
+        } else {
+            juce::ColourGradient grad(colRGB(cols.front(), 0.90f * strAlpha), mx0, midY,
+                                      colRGB(cols.back(),  0.90f * strAlpha), mx1, midY, false);
+            for (size_t i = 1; i + 1 < cols.size(); ++i) {
+                float pos = static_cast<float>(i) / static_cast<float>(cols.size() - 1);
+                float shift = 0.05f * std::sin(t * 2.2f + static_cast<float>(i) * 1.7f);
+                grad.addColour(std::clamp(pos + shift, 0.01f, 0.99f), colRGB(cols[i], 0.90f * strAlpha));
+            }
+            g.setGradientFill(grad);
+            g.fillPath(wavePath);
+        }
+        g.restoreState();
+    };
+
+    float inner0 = mx0 + FEATHER;
+    float inner1 = mx1 - FEATHER;
+    if (inner1 <= inner0) {
+        drawVertStrip(mx0, mx1, alpha * 0.75f);
+    } else {
+        drawVertStrip(inner0, inner1, alpha);
+        constexpr int kSteps = 5;
+        float sw = FEATHER / kSteps;
+        for (int s = 0; s < kSteps; ++s) {
+            float u = (static_cast<float>(s) + 0.5f) / kSteps;
+            drawVertStrip(mx0 + s * sw, mx0 + (s + 1) * sw, alpha * u);
+            drawVertStrip(mx1 - (s + 1) * sw, mx1 - s * sw, alpha * u);
+        }
+    }
+}
+
+void VoxPaintEditor::drawPaintedMotionFX(juce::Graphics& g, const PaintRegion& rg, float x0, float x1,
+                                         float midY, float maxAmp, float t) const {
+    if (x1 <= x0 + 6.0f) return;
+    uint32_t col = kEffectMeta[rg.effectId].colorRGB;
+    float span = x1 - x0;
+    juce::Colour cOrb  = colRGB(col, 0.86f);
+    juce::Colour cSoft = colRGB(col, 0.24f);
+    juce::Colour cSpec = colF(1.0f, 1.0f, 1.0f, 0.88f);
+
+    switch (rg.effectId) {
+        case kBackverb:
+            for (int k = 0; k < 4; ++k) {
+                float u = std::fmod(t * 0.72f + k * 0.25f, 1.0f);
+                float px = x0 + u * span;
+                float py = midY + std::sin(u * 8.0f + k * 1.9f) * maxAmp * 0.34f * (1.0f - u * 0.45f);
+                float r = 1.8f + u * 2.8f;
+                g.setColour(cSoft); g.fillEllipse(px - r * 2.6f, py - r * 2.6f, r * 5.2f, r * 5.2f);
+                g.setColour(cOrb);  g.fillEllipse(px - r, py - r, r * 2.0f, r * 2.0f);
+                g.setColour(cSpec); g.fillEllipse(px - r * 0.42f, py - r * 0.42f, r * 0.84f, r * 0.84f);
+            }
+            break;
+        case kStutterVox:
+            for (int k = 0; k < 4; ++k) {
+                float u = std::fmod(t * 1.25f, 1.0f);
+                int activeStep = static_cast<int>(std::floor(u * 4.0f));
+                float px = x0 + (0.14f + 0.22f * k) * span;
+                float pulse = (activeStep == k) ? 1.0f : 0.45f;
+                float bh = maxAmp * (0.24f + 0.18f * k) * (0.65f + 0.35f * pulse);
+                g.setColour(cSoft); g.drawLine(px, midY - bh, px, midY + bh, 4.5f);
+                g.setColour(cOrb);  g.drawLine(px, midY - bh, px, midY + bh, 1.8f);
+                g.setColour(cSpec);
+                g.fillEllipse(px - 2.0f, midY - bh - 2.0f, 4.0f, 4.0f);
+                g.fillEllipse(px - 2.0f, midY + bh - 2.0f, 4.0f, 4.0f);
+            }
+            break;
+        case kChop:
+            for (int k = 0; k < 6; ++k) {
+                float px = x0 + ((static_cast<float>(k) + 0.5f) / 6.0f) * span;
+                float pulse = std::max(0.0f, std::sin(t * 7.2f - k * 1.05f));
+                float bh = maxAmp * (0.20f + 0.34f * pulse);
+                g.setColour(cSoft); g.drawLine(px, midY - bh, px, midY + bh, 4.5f);
+                g.setColour(cOrb);  g.drawLine(px, midY - bh, px, midY + bh, 1.6f);
+                g.setColour(cSpec);
+                g.fillEllipse(px - 2.0f, midY - bh - 2.0f, 4.0f, 4.0f);
+                g.fillEllipse(px - 2.0f, midY + bh - 2.0f, 4.0f, 4.0f);
+            }
+            break;
+        case kThrowVox:
+            for (int k = 0; k < 4; ++k) {
+                float u = std::fmod(t * 0.62f + k * 0.25f, 1.0f);
+                float px = x0 + u * span;
+                float bounce = ((k % 2 == 0) ? -1.0f : 1.0f) * std::sin(u * 3.14159f) * maxAmp * 0.48f;
+                float r = (1.0f - u * 0.55f) * 3.6f;
+                g.setColour(cSoft); g.drawEllipse(px - r * 2.2f, midY + bounce - r * 2.2f, r * 4.4f, r * 4.4f, 1.6f);
+                g.setColour(cOrb);  g.fillEllipse(px - r, midY + bounce - r, r * 2.0f, r * 2.0f);
+                g.setColour(cSpec); g.fillEllipse(px - r * 0.4f, midY + bounce - r * 0.4f, r * 0.8f, r * 0.8f);
+            }
+            break;
+        case kDeepVox:
+            for (int k = 0; k < 3; ++k) {
+                float u = std::fmod(t * 0.65f + k * 0.33f, 1.0f);
+                float px = x0 + (0.25f + 0.25f * k) * span;
+                float r = 4.0f + u * maxAmp * 0.36f;
+                g.setColour(cSoft); g.drawEllipse(px - r * 1.4f, midY + maxAmp * 0.22f - r * 0.72f, r * 2.8f, r * 1.44f, 2.0f);
+                g.setColour(cOrb);  g.fillEllipse(px - 2.2f, midY + maxAmp * 0.22f - 2.2f, 4.4f, 4.4f);
+            }
+            break;
+        case kHighVox:
+            for (int k = 0; k < 4; ++k) {
+                float u = std::fmod(t * 0.85f + k * 0.25f, 1.0f);
+                float px = x0 + (0.14f + 0.24f * k) * span;
+                float py = midY - maxAmp * (0.12f + u * 0.56f);
+                float s = (1.0f - u * 0.6f) * 3.2f;
+                g.setColour(cSoft); g.fillEllipse(px - s * 2.1f, py - s * 2.1f, s * 4.2f, s * 4.2f);
+                g.setColour(cSpec); g.fillEllipse(px - s, py - s, s * 2.0f, s * 2.0f);
+            }
+            break;
+        case kTapeStop: {
+            float u = std::fmod(t * 0.70f, 1.0f);
+            float px = x0 + u * span;
+            float py = midY - maxAmp * 0.32f + (u * u) * maxAmp * 0.74f;
+            g.setColour(cSoft); g.drawLine(x0, midY - maxAmp * 0.32f, px, py, 2.5f);
+            g.fillEllipse(px - 6.5f, py - 6.5f, 13.0f, 13.0f);
+            g.setColour(cSpec); g.fillEllipse(px - 3.0f, py - 3.0f, 6.0f, 6.0f);
+            break;
+        }
+        case kDoubler:
+            for (int k = 0; k < 3; ++k) {
+                float u = std::fmod(t * 0.78f + k * 0.33f, 1.0f);
+                float px = x0 + u * span;
+                float sep = 6.0f + std::sin(u * 3.14159f) * maxAmp * 0.36f;
+                g.setColour(cOrb);  g.fillEllipse(px - 2.6f, midY - sep - 2.6f, 5.2f, 5.2f);
+                g.fillEllipse(px - 2.6f, midY + sep - 2.6f, 5.2f, 5.2f);
+                g.setColour(cSpec); g.fillEllipse(px - 1.2f, midY - sep - 1.2f, 2.4f, 2.4f);
+                g.fillEllipse(px - 1.2f, midY + sep - 1.2f, 2.4f, 2.4f);
+            }
+            break;
+        case kPhone: {
+            float cx = x0 + span * 0.5f;
+            for (int k = 0; k < 3; ++k) {
+                float u = std::fmod(t * 0.90f + k * 0.33f, 1.0f);
+                float rad = 4.0f + u * std::min(span * 0.45f, maxAmp * 0.65f);
+                g.setColour(cSoft); g.drawEllipse(cx - rad, midY - rad, rad * 2.0f, rad * 2.0f, 1.8f);
+            }
+            g.setColour(cSpec); g.fillEllipse(cx - 2.8f, midY - 2.8f, 5.6f, 5.6f);
+            break;
+        }
+        case kRise:
+            for (int k = 0; k < 4; ++k) {
+                float u = std::fmod(t * 0.85f + k * 0.25f, 1.0f);
+                float px = x0 + (0.14f + 0.72f * u) * span;
+                float py = midY + maxAmp * 0.38f - u * maxAmp * 0.82f;
+                g.setColour(cOrb);
+                g.drawLine(px - 3.5f, py + 3.0f, px, py - 2.0f, 1.8f);
+                g.drawLine(px, py - 2.0f, px + 3.5f, py + 3.0f, 1.8f);
+                g.setColour(cSpec); g.fillEllipse(px - 1.6f, py - 3.6f, 3.2f, 3.2f);
+            }
+            break;
+        case kFreeze:
+            for (int k = 0; k < 4; ++k) {
+                float px = x0 + (0.16f + 0.22f * k) * span;
+                float py = midY + std::sin(t * 1.6f + k * 1.9f) * maxAmp * 0.42f;
+                float r = 2.6f + 1.2f * std::sin(t * 3.2f + k);
+                g.setColour(cSoft); g.fillEllipse(px - r * 2.4f, py - r * 2.4f, r * 4.8f, r * 4.8f);
+                g.setColour(cSpec);
+                g.drawLine(px - r, py, px + r, py, 1.3f);
+                g.drawLine(px, py - r, px, py + r, 1.3f);
+            }
+            break;
+        case kPanning:
+            for (int k = 0; k < 4; ++k) {
+                float u = static_cast<float>(k) * 0.25f + 0.12f;
+                float px = x0 + u * span;
+                float py = midY + std::sin(t * 5.2f + k * 1.4f) * maxAmp * 0.46f;
+                g.setColour(cSoft);
+                g.drawLine(px, midY - maxAmp * 0.46f, px, midY + maxAmp * 0.46f, 1.4f);
+                g.fillEllipse(px - 6.0f, py - 6.0f, 12.0f, 12.0f);
+                g.setColour(cSpec); g.fillEllipse(px - 2.4f, py - 2.4f, 4.8f, 4.8f);
+            }
+            break;
+        case kPrism: {
+            float cx = x0 + span * 0.5f;
+            for (int k = 0; k < 3; ++k) {
+                float ang = t * 2.2f + k * 2.0944f;
+                float px = cx + std::cos(ang) * std::min(span * 0.36f, 48.0f);
+                float py = midY + std::sin(ang * 1.4f) * maxAmp * 0.36f;
+                g.setColour(cSoft);
+                g.drawLine(cx, midY, px, py, 1.4f);
+                g.fillEllipse(px - 6.5f, py - 6.5f, 13.0f, 13.0f);
+                g.setColour(cSpec); g.fillEllipse(px - 2.4f, py - 2.4f, 4.8f, 4.8f);
+            }
+            break;
+        }
+        default:
+            for (int k = 0; k < 5; ++k) {
+                float u = std::fmod(t * 0.90f + k * 0.20f, 1.0f);
+                float px = x0 + u * span;
+                float py = midY + std::sin(t * 5.5f + u * 11.0f) * maxAmp * 0.34f;
+                g.setColour(cSoft); g.fillEllipse(px - 5.5f, py - 5.5f, 11.0f, 11.0f);
+                g.setColour(cSpec); g.fillEllipse(px - 2.2f, py - 2.2f, 4.4f, 4.4f);
+            }
+            break;
+    }
+}
+
+void VoxPaintEditor::paint(juce::Graphics& g) {
+    if (!engine) return;
+    float sx = static_cast<float>(getWidth()) / static_cast<float>(kUiWidth);
+    float sy = static_cast<float>(getHeight()) / static_cast<float>(kUiHeight);
+    g.addTransform(juce::AffineTransform::scale(sx, sy));
+
+    float dtSec = 1.0f / 60.0f;
+    float timeSec = animClock;
+    bool capNow = engine->isCapturing();
+    auto regs = engine->getRegionsSnapshot();
+    int selRegId = engine->getSelectedRegionId();
+    int effInspector = effectiveInspectorEffect();
+    uint32_t brushRGB = (effInspector >= 0) ? kEffectMeta[effInspector].colorRGB : 0xA066FF;
+    float activeTabCx = (activeEffect >= 0) ? rcTabs[activeEffect].cx() : -100.0f;
+
+    renderBackdrop(g, timeSec, brushRGB, activeTabCx, capNow);
+
+    // 1. Logo + Create By Team Audio Wave pill
+    {
+        float targetH = rcLogo.h() * 0.62f;
+        float sc = targetH / kLogoVecH;
+        float x0 = rcLogo.left;
+        float y0 = rcLogo.top + 1.0f;
+        juce::AffineTransform xf = juce::AffineTransform::scale(sc).translated(x0, y0);
+
+        g.saveState();
+        g.addTransform(xf);
+        juce::ColourGradient pGrad(colRGB(0xC5A3FF, 1.0f), 0.0f, 4.0f, colRGB(0xAC82FD, 1.0f), 0.0f, kLogoVecH - 4.0f, false);
+        g.setGradientFill(pGrad);
+        g.fillPath(logoPathPill);
+        g.setColour(colF(0.032f, 0.020f, 0.068f, 1.0f));
+        g.fillPath(logoPathDark);
+        g.setColour(colF(0.99f, 0.99f, 1.0f, 1.0f));
+        g.fillPath(logoPathWhite);
+        g.restoreState();
+
+        RectF rSigDraw = rcSig.shifted(0.0f, (pressedBtn == 24) ? 1.0f : ((hoverBtn == 24) ? -0.4f : 0.0f));
+        drawAcrylicKey3D(g, rSigDraw, 9.0f, 0x7A4CE0, false, hoverBtn == 24, pressedBtn == 24, 0.94f);
+        drawTextFit(g, "Create By Team Audio Wave", rSigDraw, 10.0f, true,
+                    hoverBtn == 24 ? colF(0.98f, 0.95f, 1.0f, 1.0f) : colRGB(0xDEC6FF, 1.0f));
+    }
+
+    auto shiftBtn = [&](const RectF& r, int btnId) -> RectF {
+        float dy = (pressedBtn == btnId) ? 1.2f : ((hoverBtn == btnId) ? -0.4f : 0.0f);
+        return r.shifted(0.0f, dy);
+    };
+
+    // Top-Right Utility Pills
+    int curSnap = engine->getSnapMode();
+    const char* snapLabels[4] = { "Snap", "1/4", "1/8", "1/16" };
+    drawAcrylicKey3D(g, rcSnapBtn, 12.0f, (curSnap > 0) ? 0x8F6BF0 : 0x524672, curSnap > 0, hoverBtn == 23, pressedBtn == 23, 0.96f);
+    drawTextFit(g, snapLabels[curSnap], shiftBtn(rcSnapBtn, 23), 10.5f, true,
+                (curSnap > 0) ? colF(0.05f, 0.03f, 0.10f, 1.0f) : colF(0.76f, 0.74f, 0.88f, 0.88f));
+
+    drawAcrylicKey3D(g, rcVibeBtn, 12.0f, 0x524672, false, hoverBtn == 21, pressedBtn == 21, 0.96f);
+    {
+        RectF rVb = shiftBtn(rcVibeBtn, 21);
+        g.setColour(colRGB(brushRGB, 0.95f));
+        g.fillEllipse(rVb.left + 12.5f - 3.3f, rVb.cy() - 3.3f, 6.6f, 6.6f);
+        drawTextFit(g, "Presets", { rVb.left + 18.0f, rVb.top, rVb.right - 5.0f, rVb.bottom },
+                    10.5f, true, colRGB(0xEFEAFF, 1.0f));
+    }
+
+    bool bypNow = engine->isBypassed();
+    drawAcrylicKey3D(g, rcBypassBtn, 12.0f, bypNow ? 0xFF8C24 : 0x524672, bypNow, hoverBtn == 22, pressedBtn == 22, 0.96f);
+    drawTextFit(g, bypNow ? "BYP" : "A/B", shiftBtn(rcBypassBtn, 22), 10.5f, true,
+                bypNow ? colF(0.05f, 0.03f, 0.08f, 1.0f) : colF(0.92f, 0.90f, 0.98f, 0.95f));
+
+    drawAcrylicKey3D(g, rcUndo, 12.0f, 0x4A4068, false, hoverBtn == 6, pressedBtn == 6, 0.96f);
+    drawTextFit(g, juce::CharPointer_UTF8("\xe2\x86\xb6"), shiftBtn(rcUndo, 6), 13.0f, false,
+                colF(0.92f, 0.90f, 1.0f, engine->canUndo() ? 0.96f : 0.34f));
+
+    drawAcrylicKey3D(g, rcRedo, 12.0f, 0x4A4068, false, hoverBtn == 7, pressedBtn == 7, 0.96f);
+    drawTextFit(g, juce::CharPointer_UTF8("\xe2\x86\xb7"), shiftBtn(rcRedo, 7), 13.0f, false,
+                colF(0.92f, 0.90f, 1.0f, engine->canRedo() ? 0.96f : 0.34f));
+
+    drawAcrylicKey3D(g, rcClear, 12.0f, 0x4A4068, false, hoverBtn == 8, pressedBtn == 8, 0.96f);
+    {
+        RectF rClr = shiftBtn(rcClear, 8);
+        float clrAlpha = regs.empty() ? 0.45f : 0.96f;
+        float cx = rClr.left + 14.5f, cy = rClr.cy();
+        g.setColour(colF(0.93f, 0.91f, 0.99f, clrAlpha));
+        g.drawLine(cx - 1.5f, cy - 5.2f, cx + 1.5f, cy - 5.2f, 1.15f);
+        g.drawLine(cx - 4.2f, cy - 3.6f, cx + 4.2f, cy - 3.6f, 1.15f);
+        g.drawRoundedRectangle(cx - 3.1f, cy - 3.2f, 6.2f, 7.8f, 0.9f, 1.1f);
+        g.drawLine(cx - 1.1f, cy - 1.4f, cx - 1.1f, cy + 2.8f, 0.95f);
+        g.drawLine(cx + 1.1f, cy - 1.4f, cx + 1.1f, cy + 2.8f, 0.95f);
+        drawTextFit(g, "Clear all", { rClr.left + 22.0f, rClr.top, rClr.right - 5.0f, rClr.bottom },
+                    10.5f, true, colF(0.94f, 0.92f, 1.0f, clrAlpha), juce::Justification::centredLeft);
+    }
+
+    drawAcrylicKey3D(g, rcBpm, 12.0f, 0x4A4068, false, hoverBtn == 9, pressedBtn == 9, 0.96f);
+    {
+        RectF rBp = shiftBtn(rcBpm, 9);
+        drawTextFit(g, juce::String(static_cast<int>(std::round(engine->getBpm()))),
+                    { rBp.left + 6.0f, rBp.top, rBp.left + 38.0f, rBp.bottom }, 10.5f, true,
+                    colF(0.98f, 0.97f, 1.0f, 1.0f), juce::Justification::centredRight);
+        drawTextFit(g, "BPM", { rBp.left + 42.0f, rBp.top, rBp.right - 6.0f, rBp.bottom }, 10.0f, true,
+                    colF(0.68f, 0.65f, 0.80f, 0.86f), juce::Justification::centredLeft);
+    }
+
+    drawAcrylicKey3D(g, rcHelp, 12.0f, showHelpModal ? 0xA066FF : 0x4A4068, showHelpModal, hoverBtn == 13, pressedBtn == 13, 0.96f);
+    drawTextFit(g, "?", shiftBtn(rcHelp, 13), 12.0f, true,
+                showHelpModal ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colF(0.94f, 0.92f, 1.0f, 0.95f));
+
+    drawAcrylicKey3D(g, rcSettings, 12.0f, showSettingsModal ? 0x8F68FF : 0x4A4068, showSettingsModal, hoverBtn == 14, pressedBtn == 14, 0.96f);
+    {
+        RectF rSet = shiftBtn(rcSettings, 14);
+        float sx0 = rSet.cx(), sy0 = rSet.cy();
+        juce::Colour fg = showSettingsModal ? colF(0.05f, 0.03f, 0.10f, 1.0f) : colF(0.92f, 0.90f, 1.0f, 0.92f);
+        juce::Colour bg = showSettingsModal ? colRGB(0x8F68FF, 1.0f) : colF(0.065f, 0.052f, 0.112f, 1.0f);
+        g.setColour(fg);
+        g.drawLine(sx0 - 5.2f, sy0 - 2.6f, sx0 + 5.2f, sy0 - 2.6f, 1.15f);
+        g.drawLine(sx0 - 5.2f, sy0 + 2.6f, sx0 + 5.2f, sy0 + 2.6f, 1.15f);
+        g.setColour(bg); g.fillEllipse(sx0 + 2.2f - 1.85f, sy0 - 2.6f - 1.85f, 3.7f, 3.7f);
+        g.setColour(fg); g.drawEllipse(sx0 + 2.2f - 1.85f, sy0 - 2.6f - 1.85f, 3.7f, 3.7f, 1.15f);
+        g.setColour(bg); g.fillEllipse(sx0 - 2.2f - 1.85f, sy0 + 2.6f - 1.85f, 3.7f, 3.7f);
+        g.setColour(fg); g.drawEllipse(sx0 - 2.2f - 1.85f, sy0 + 2.6f - 1.85f, 3.7f, 3.7f, 1.15f);
+    }
+
+    // Transport Outer Housing Capsule (Capture | Play | Drag out)
+    {
+        RectF rcDock{ rcCapture.left - 5.0f, rcCapture.top - 5.0f, rcDragOut.right + 5.0f, rcDragOut.bottom + 5.0f };
+        g.setColour(colF(0.008f, 0.004f, 0.020f, 0.44f));
+        g.fillRoundedRectangle(rcDock.left + 1.0f, rcDock.top + 2.0f, rcDock.w(), rcDock.h() + 1.0f, 23.5f);
+        g.setColour(colF(0.045f, 0.033f, 0.080f, 0.96f));
+        g.fillRoundedRectangle(rcDock.j(), 23.0f);
+        g.setColour(colF(0.28f, 0.24f, 0.40f, 0.42f));
+        g.drawRoundedRectangle(rcDock.j(), 23.0f, 1.0f);
+    }
+
+    drawAcrylicKey3D(g, rcCapture, 18.0f, capNow ? 0xFF3645 : 0xB82D40, capNow, hoverBtn == 1, pressedBtn == 1, 0.98f);
+    {
+        RectF rCapT = shiftBtn(rcCapture, 1);
+        float cx = rCapT.cx(), cy = rCapT.cy();
+        if (!capNow) {
+            g.setColour(colF(0.22f, 0.045f, 0.065f, 0.26f));
+            g.fillRoundedRectangle(rCapT.j(), 18.0f);
+            g.setColour(colF(0.75f, 0.22f, 0.28f, hoverBtn == 1 ? 0.72f : 0.44f));
+            g.drawRoundedRectangle(rCapT.j(), 18.0f, 1.0f);
+        }
+        g.setColour(colRGB(0xFF3848, capNow ? 0.42f : 0.22f));
+        g.fillEllipse(cx - 30.0f - 7.0f, cy - 7.0f, 14.0f, 14.0f);
+        g.setColour(capNow ? colF(1.0f, 0.96f, 0.96f, 1.0f) : colRGB(0xEF4444, 1.0f));
+        g.fillEllipse(cx - 30.0f - 4.4f, cy - 4.4f, 8.8f, 8.8f);
+        drawTextFit(g, capNow ? "Stop" : "Capture", { cx - 18.0f, rCapT.top, rCapT.right - 8.0f, rCapT.bottom },
+                    13.0f, true, colF(0.98f, 0.97f, 1.0f, 1.0f), juce::Justification::centredLeft);
+    }
+
+    bool playingNow = engine->isPlaying();
+    drawAcrylicKey3D(g, rcPlay, 18.0f, playingNow ? 0xB985FF : 0x5E4A99, playingNow, hoverBtn == 2, pressedBtn == 2, 0.98f);
+    {
+        RectF rPlayT = shiftBtn(rcPlay, 2);
+        float cx = rPlayT.cx(), cy = rPlayT.cy();
+        g.setColour(playingNow ? colF(0.05f, 0.03f, 0.10f, 1.0f) : colRGB(0x9474FF, 1.0f));
+        if (playingNow) {
+            g.fillRoundedRectangle(cx - 26.0f, cy - 4.4f, 8.8f, 8.8f, 1.2f);
+        } else {
+            juce::Path tri;
+            tri.addTriangle(cx - 24.5f, cy - 5.2f, cx - 15.5f, cy, cx - 24.5f, cy + 5.2f);
+            g.fillPath(tri);
+        }
+        drawTextFit(g, playingNow ? "Stop" : "Play", { cx - 10.0f, rPlayT.top, rPlayT.right - 8.0f, rPlayT.bottom },
+                    13.0f, true, playingNow ? colF(0.05f, 0.03f, 0.10f, 1.0f) : colF(0.97f, 0.96f, 1.0f, 1.0f),
+                    juce::Justification::centredLeft);
+    }
+
+    bool canDragOut = !regs.empty();
+    {
+        RectF rDragT = shiftBtn(rcDragOut, 5);
+        if (canDragOut) {
+            g.setColour(colRGB(0xC9A7FF, hoverBtn == 5 ? 0.24f : 0.14f));
+            g.fillRoundedRectangle(rDragT.left - 2.0f, rDragT.top - 1.5f, rDragT.w() + 4.0f, rDragT.h() + 3.5f, 19.5f);
+            juce::ColourGradient dGrad(colRGB(hoverBtn == 5 ? 0xEAD8FF : 0xDFC8FF, 1.0f), rDragT.left, rDragT.top,
+                                       colRGB(hoverBtn == 5 ? 0xD7BAFF : 0xCAADFF, 1.0f), rDragT.left, rDragT.bottom, false);
+            g.setGradientFill(dGrad);
+            g.fillRoundedRectangle(rDragT.j(), 18.0f);
+            g.setColour(colRGB(0xF5EBFF, 0.78f));
+            g.drawRoundedRectangle(rDragT.j(), 18.0f, 1.0f);
+        } else {
+            drawAcrylicKey3D(g, rcDragOut, 18.0f, 0x564A7A, false, hoverBtn == 5, pressedBtn == 5, 0.96f);
+        }
+
+        float cy = rDragT.cy();
+        float iconX = canDragOut ? (rDragT.left + 21.0f) : (rDragT.cx() - 34.0f);
+        juce::Colour fgCol = canDragOut ? colF(0.06f, 0.04f, 0.12f, 1.0f) : colF(0.92f, 0.90f, 1.0f, 0.94f);
+        juce::Path tray;
+        tray.startNewSubPath(iconX, cy + 2.0f); tray.lineTo(iconX, cy - 5.2f);
+        tray.startNewSubPath(iconX - 3.2f, cy - 2.2f); tray.lineTo(iconX, cy - 5.4f); tray.lineTo(iconX + 3.2f, cy - 2.2f);
+        tray.startNewSubPath(iconX - 5.2f, cy + 1.2f); tray.lineTo(iconX - 5.2f, cy + 4.8f);
+        tray.lineTo(iconX + 5.2f, cy + 4.8f); tray.lineTo(iconX + 5.2f, cy + 1.2f);
+        g.setColour(fgCol);
+        g.strokePath(tray, juce::PathStrokeType(1.65f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+        if (canDragOut) {
+            drawTextFit(g, "Drag out", { rDragT.left + 31.0f, rDragT.top, rDragT.right - 44.0f, rDragT.bottom },
+                        13.0f, true, fgCol, juce::Justification::centredLeft);
+            bool seen[kNumEffects]{};
+            std::vector<int> usedEffs;
+            for (const auto& rg : regs) if (!seen[rg.effectId]) { seen[rg.effectId] = true; usedEffs.push_back(rg.effectId); }
+            int count = std::min(static_cast<int>(usedEffs.size()), 7);
+            float dotRight = rDragT.right - 15.0f, step = 5.4f;
+            float dotLeft = dotRight - static_cast<float>(std::max(0, count - 1)) * step;
+            if (dotLeft < rDragT.left + 98.0f) {
+                count = std::max(1, static_cast<int>((dotRight - (rDragT.left + 98.0f)) / step) + 1);
+                dotLeft = dotRight - static_cast<float>(count - 1) * step;
+            }
+            for (int k = 0; k < count; ++k) {
+                float dx = dotLeft + k * step;
+                g.setColour(colRGB(kEffectMeta[usedEffs[k]].colorRGB, 1.0f));
+                g.fillEllipse(dx - 4.5f, cy - 4.5f, 9.0f, 9.0f);
+                g.setColour(colF(0.08f, 0.05f, 0.14f, 0.94f));
+                g.drawEllipse(dx - 4.5f, cy - 4.5f, 9.0f, 9.0f, 1.25f);
+            }
+        } else {
+            drawTextFit(g, "Drag out", { iconX + 10.0f, rDragT.top, rDragT.right - 8.0f, rDragT.bottom },
+                        13.0f, true, fgCol, juce::Justification::centredLeft);
+        }
+    }
+
+    // 2. Effect Carousel
+    drawAcrylicKey3D(g, rcScrollLeft, 13.0f, 0x8C6BFF, false, tabScroll > 2.0f && rcScrollLeft.contains(mouseX, mouseY),
+                     false, (tabScroll > 2.0f) ? 0.95f : 0.65f);
+    drawTextFit(g, "<", rcScrollLeft, 13.0f, true, colF(1, 1, 1, (tabScroll > 2.0f) ? 0.96f : 0.35f));
+    drawAcrylicKey3D(g, rcScrollRight, 13.0f, 0x8C6BFF, false, tabScroll < maxTabScroll - 2.0f && rcScrollRight.contains(mouseX, mouseY),
+                     false, (tabScroll < maxTabScroll - 2.0f) ? 0.95f : 0.65f);
+    drawTextFit(g, ">", rcScrollRight, 13.0f, true, colF(1, 1, 1, (tabScroll < maxTabScroll - 2.0f) ? 0.96f : 0.35f));
+
+    {
+        g.saveState();
+        clipRectF(g, rcCarousel.left - 4.0f, rcCarousel.top - 10.0f, rcCarousel.w() + 8.0f, rcCarousel.h() + 22.0f);
+        for (int i = 0; i < kNumEffects; ++i) {
+            bool isSel = (activeEffect == i), isHov = (hoverTab == i);
+            uint32_t c = kEffectMeta[i].colorRGB;
+            drawEffectCard(g, i, rcTabs[i], isSel, isHov);
+
+            if (rippleTab == i && rippleProg < 1.0f) {
+                float rad = 16.0f + rippleProg * 110.0f;
+                g.saveState();
+                juce::Path rp; rp.addRoundedRectangle(rcTabs[i].j(), 14.0f);
+                g.reduceClipRegion(rp);
+                g.setColour(colRGB(c, (1.0f - rippleProg) * 0.35f));
+                g.fillEllipse(rcTabs[i].cx() - rad, rcTabs[i].cy() - rad * 0.55f, rad * 2.0f, rad * 1.10f);
+                g.restoreState();
+            }
+
+            float icx = rcTabs[i].left + 29.0f;
+            float icy = rcTabs[i].cy() + (isHov && !isSel ? -0.5f : 0.0f);
+            g.setColour(isSel ? colF(0.05f, 0.03f, 0.12f, 0.16f) : colRGB(c, 0.14f));
+            g.fillRoundedRectangle(icx - 14.0f, icy - 13.0f, 28.0f, 26.0f, 8.0f);
+            g.setColour(isSel ? colF(1.0f, 1.0f, 1.0f, 0.32f) : colRGB(c, 0.38f));
+            g.drawRoundedRectangle(icx - 14.0f, icy - 13.0f, 28.0f, 26.0f, 8.0f, 0.9f);
+            drawEffectIcon(g, i, icx, icy, 17.5f, isSel ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colRGB(c));
+
+            drawTextFit(g, kEffectMeta[i].name, { rcTabs[i].left + 50.0f, rcTabs[i].top, rcTabs[i].right - 10.0f, rcTabs[i].bottom },
+                        13.0f, true, isSel ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colF(0.96f, 0.96f, 1.0f, 1.0f),
+                        juce::Justification::centredLeft);
+
+            int cnt = engine->getRegionCountForEffect(i);
+            if (cnt > 0) {
+                RectF badge{ rcTabs[i].right - 19.0f, rcTabs[i].top - 5.0f, rcTabs[i].right + 1.0f, rcTabs[i].top + 15.0f };
+                drawAcrylicKey3D(g, badge, 10.0f, c, true, false, false, 1.0f);
+                drawTextFit(g, juce::String(cnt), badge, 10.0f, true, colF(0.04f, 0.03f, 0.08f, 1.0f));
+            }
+        }
+        g.restoreState();
+    }
+
+    // 3. Waveform Stage
+    uint32_t stageBorderCol = capNow ? 0xFF425A : brushRGB;
+    g.setColour(colF(0.038f, 0.025f, 0.072f, 0.88f));
+    g.fillRoundedRectangle(rcStage.j(), 14.0f);
+    g.setColour(colRGB(stageBorderCol, capNow ? 0.88f : ((usedOnce || !regs.empty()) ? 0.34f : 0.62f)));
+    g.drawRoundedRectangle(rcStage.j(), 14.0f, capNow ? 1.6f : 1.25f);
+
+    {
+        g.saveState();
+        juce::Path clipStage; clipStage.addRoundedRectangle(rcStage.j(), 14.0f);
+        g.reduceClipRegion(clipStage);
+
+        drawEllipticalRadialGlow(g, rcStage.cx(), rcStage.cy() * 0.92f, rcStage.w() * 0.45f, 150.0f,
+                                 capNow ? colRGB(0xFF364D, 0.14f) : colF(0.18f, 0.11f, 0.34f, 0.22f), colF(0, 0, 0, 0));
+
+        // Adaptive Bar Grid & Ruler
+        double secPerBar = (60.0 / engine->getBpm()) * 4.0;
+        int startBar = engine->getCaptureStartBar();
+        if (secPerBar > 0.05) {
+            int snapM = engine->getSnapMode();
+            if (snapM > 0) {
+                double stepSec = (60.0 / engine->getBpm()) / snapDivisorForMode(snapM);
+                if (stepSec > 0.01 && (viewDurSec / stepSec) <= 140.0) {
+                    int g0 = static_cast<int>(std::floor(viewStartSec / stepSec));
+                    int g1 = static_cast<int>(std::ceil((viewStartSec + viewDurSec) / stepSec));
+                    g.setColour(colF(0.55f, 0.45f, 0.92f, 0.10f));
+                    for (int gi = g0; gi <= g1; ++gi) {
+                        float gx = secToX(gi * stepSec);
+                        if (gx >= rcStage.left + 12.0f && gx <= rcStage.right - 12.0f)
+                            g.drawLine(gx, rcStage.top + 22.0f, gx, rcStage.bottom - 34.0f, 0.8f);
+                    }
+                }
+            }
+            int firstB = static_cast<int>(std::floor(viewStartSec / secPerBar));
+            int lastB  = static_cast<int>(std::ceil((viewStartSec + viewDurSec) / secPerBar));
+            double pxPerBar = rcStage.w() * (secPerBar / std::max(0.01, viewDurSec));
+            int gridStep  = (pxPerBar < 9.0) ? 4 : ((pxPerBar < 18.0) ? 2 : 1);
+            int labelStep = (pxPerBar < 8.0) ? 16 : ((pxPerBar < 15.0) ? 8 : ((pxPerBar < 26.0) ? 4 : ((pxPerBar < 44.0) ? 2 : 1)));
+            float rulerMaxX = rcMeterBox.left - 14.0f;
+            for (int b = firstB; b <= lastB; ++b) {
+                float bx = secToX(b * secPerBar);
+                if (bx >= rcStage.left + 12.0f && bx <= rcStage.right - 12.0f) {
+                    bool isMajor = (b % labelStep) == 0;
+                    if (isMajor) {
+                        g.setColour(colF(0.55f, 0.48f, 0.78f, 0.22f));
+                        g.drawLine(bx, rcStage.top + 22.0f, bx, rcStage.bottom - 34.0f, 1.0f);
+                    } else if ((b % gridStep) == 0) {
+                        g.setColour(colF(0.45f, 0.40f, 0.65f, 0.11f));
+                        g.drawLine(bx, rcStage.top + 22.0f, bx, rcStage.bottom - 34.0f, 0.85f);
+                    }
+                    if (isMajor && bx + 12.0f < rulerMaxX) {
+                        drawTextFit(g, juce::String(startBar + b), { bx - 16.0f, rcStage.top + 5.0f, bx + 16.0f, rcStage.top + 20.0f },
+                                    10.0f, true, colF(0.58f, 0.56f, 0.74f, 0.92f));
+                    }
+                }
+            }
+        }
+
+        float midY = rcStage.top + rcStage.h() * 0.43f;
+        float maxAmp = (rcStage.h() - 68.0f) * 0.48f;
+        float rmsLive = 0.5f * (engine->getLiveRmsL() + engine->getLiveRmsR());
+        float animDepth = (engine->isPlaying() || capNow) ? std::clamp(0.145f + rmsLive * 0.22f, 0.14f, 0.28f) : 0.088f;
+        double phSecNow = static_cast<double>(engine->getPlayhead()) / std::max(1.0, engine->getSampleRate());
+        float phFracNow = (viewDurSec > 0.01) ? static_cast<float>((phSecNow - viewStartSec) / viewDurSec) : -1.0f;
+
+        // Live Stereo Meter + CLIP
+        {
+            float mX = rcMeterBox.left, mY = rcMeterBox.top + 2.0f, mW = 52.0f;
+            float pkL = std::clamp(engine->getLivePeakL(), 0.0f, 1.0f);
+            float pkR = std::clamp(engine->getLivePeakR(), 0.0f, 1.0f);
+            float lNorm = std::clamp(engine->getLiveRmsL() * 2.8f, 0.0f, 1.0f);
+            float rNorm = std::clamp(engine->getLiveRmsR() * 2.8f, 0.0f, 1.0f);
+            bool clipped = engine->isClipped();
+
+            g.setColour(colF(0.12f, 0.09f, 0.22f, 0.85f));
+            g.fillRoundedRectangle(mX, mY, mW, 4.5f, 2.2f);
+            g.fillRoundedRectangle(mX, mY + 6.5f, mW, 4.5f, 2.2f);
+            if (lNorm > 0.01f) {
+                g.setColour((pkL > 0.88f) ? colRGB(0xFFAB1F, 0.95f) : colRGB(brushRGB, 0.92f));
+                g.fillRoundedRectangle(mX, mY, mW * lNorm, 4.5f, 2.2f);
+            }
+            if (rNorm > 0.01f) {
+                g.setColour((pkR > 0.88f) ? colRGB(0xFFAB1F, 0.95f) : colRGB(0x12D0F5, 0.92f));
+                g.fillRoundedRectangle(mX, mY + 6.5f, mW * rNorm, 4.5f, 2.2f);
+            }
+            g.setColour(colF(1.0f, 1.0f, 1.0f, 0.92f));
+            if (pkL > 0.03f) g.drawLine(mX + mW * pkL, mY, mX + mW * pkL, mY + 4.5f, 1.5f);
+            if (pkR > 0.03f) g.drawLine(mX + mW * pkR, mY + 6.5f, mX + mW * pkR, mY + 11.0f, 1.5f);
+
+            RectF rcClip{ mX + mW + 5.0f, mY - 1.0f, rcMeterBox.right, mY + 12.0f };
+            g.setColour(clipped ? colRGB(0xFF3648, 0.95f) : colF(0.11f, 0.08f, 0.20f, 0.86f));
+            g.fillRoundedRectangle(rcClip.j(), 4.0f);
+            g.setColour(clipped ? colRGB(0xFF8090, 0.95f) : colF(0.32f, 0.28f, 0.48f, 0.42f));
+            g.drawRoundedRectangle(rcClip.j(), 4.0f, 0.9f);
+            drawTextFit(g, "CLIP", rcClip, 9.5f, true, clipped ? colF(1, 1, 1, 1) : colF(0.55f, 0.52f, 0.68f, 0.68f));
+        }
+
+        std::vector<float> peaks;
+        engine->getWaveformPeaks(viewStartSec, viewStartSec + viewDurSec, 340, peaks);
+        juce::Path wavePg;
+        if (engine->getCapturedFrames() > 0) {
+            wavePg = buildWavePath(peaks, midY, maxAmp, 1.25f, timeSec, animDepth, phFracNow, playingNow || capNow, true);
+        }
+
+        if (!wavePg.isEmpty()) {
+            g.setColour(colF(0.75f, 0.68f, 1.0f, 0.14f));
+            g.strokePath(wavePg, juce::PathStrokeType(5.0f));
+            fillWaveGradient(g, wavePg, midY, maxAmp, colRGB(0x6D53AE, 0.82f), colRGB(0xAC92E8, 0.93f), colRGB(0xFAF8FF, 0.99f));
+
+            auto innerPg = buildWavePath(peaks, midY, maxAmp * 0.42f, 0.4f, timeSec * 1.18f + 0.5f, animDepth * 0.85f, phFracNow, playingNow || capNow, true);
+            if (!innerPg.isEmpty()) {
+                fillWaveGradient(g, innerPg, midY, maxAmp * 0.42f, colRGB(0xCFC0F7, 0.18f), colRGB(0xEFEAFF, 0.56f), colF(1.0f, 1.0f, 1.0f, 0.94f));
+            }
+            g.setColour(colF(0.84f, 0.78f, 1.0f, 0.28f));
+            g.strokePath(wavePg, juce::PathStrokeType(1.0f));
+            g.setColour(colF(1.0f, 1.0f, 1.0f, 0.42f));
+            g.drawLine(rcStage.left + 12.0f, midY, rcStage.right - 12.0f, midY, 0.8f);
+        } else {
+            g.setColour(colF(0.56f, 0.48f, 0.82f, 0.30f));
+            g.drawLine(rcStage.left + 14.0f, midY, rcStage.right - 14.0f, midY, 1.0f);
+            juce::Path idlePg;
+            idlePg.startNewSubPath(rcStage.left + 14.0f, midY);
+            for (int k = 0; k <= 120; ++k) {
+                float u = static_cast<float>(k) / 120.0f;
+                float env = std::sin(u * 3.14159f);
+                float dy = (8.0f * std::sin(u * 22.0f - timeSec * 2.2f) + 4.0f * std::cos(u * 37.0f + timeSec * 3.1f)) * env * env;
+                idlePg.lineTo(rcStage.left + 14.0f + u * (rcStage.w() - 28.0f), midY + dy);
+            }
+            g.setColour(colRGB(brushRGB, 0.28f));
+            g.strokePath(idlePg, juce::PathStrokeType(1.6f));
+        }
+
+        if (!wavePg.isEmpty() && !regs.empty()) {
+            for (int e = 0; e < kNumEffects; ++e) {
+                std::vector<float> wPeaks;
+                engine->getWetLanePeaks(e, viewStartSec, viewStartSec + viewDurSec, 340, wPeaks);
+                bool anyWet = false;
+                for (float& v : wPeaks) { v = std::min(0.85f, v); if (v > 0.01f) anyWet = true; }
+                if (!anyWet) continue;
+                auto wetPg = buildWavePath(wPeaks, midY, maxAmp * 0.72f, 0.0f, timeSec + e * 0.8f, 0.055f);
+                if (!wetPg.isEmpty()) {
+                    fillWaveGradient(g, wetPg, midY, maxAmp * 0.72f,
+                                     colRGB(kEffectMeta[e].colorRGB, 0.14f),
+                                     colRGB(kEffectMeta[e].colorRGB, 0.25f),
+                                     colRGB(kEffectMeta[e].colorRGB, 0.34f));
+                }
+            }
+
+            std::vector<double> cuts;
+            for (const auto& rg : regs) { cuts.push_back(rg.startSec); cuts.push_back(rg.endSec); }
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end(), [](double a, double b) { return std::abs(a - b) < 1e-4; }), cuts.end());
+
+            for (size_t idx = 0; idx + 1 < cuts.size(); ++idx) {
+                double t0 = cuts[idx], t1 = cuts[idx + 1], tm = 0.5 * (t0 + t1);
+                std::vector<uint32_t> cols;
+                for (const auto& rg : regs) if (rg.startSec <= tm && tm <= rg.endSec) cols.push_back(kEffectMeta[rg.effectId].colorRGB);
+                if (cols.empty()) continue;
+                float x0 = std::clamp(secToX(t0), rcStage.left + 8.0f, rcStage.right - 8.0f);
+                float x1 = std::clamp(secToX(t1), rcStage.left + 8.0f, rcStage.right - 8.0f);
+                if (x1 > x0 + 1.0f) {
+                    fillFeatheredRegion(g, wavePg, x0, x1, midY - maxAmp - 3.0f, midY + maxAmp + 3.0f, cols, midY, maxAmp, timeSec, 0.94f);
+                }
+            }
+            for (const auto& rg : regs) {
+                float x0 = std::clamp(secToX(rg.startSec), rcStage.left + 8.0f, rcStage.right - 8.0f);
+                float x1 = std::clamp(secToX(rg.endSec),   rcStage.left + 8.0f, rcStage.right - 8.0f);
+                drawPaintedMotionFX(g, rg, x0, x1, midY, maxAmp, timeSec);
+            }
+        }
+
+        if (!wavePg.isEmpty() && dragMode == DragMode::PaintNew && activeEffect >= 0) {
+            double p0 = std::min(dragAnchorSec, dragCurSec), p1 = std::max(dragAnchorSec, dragCurSec);
+            float x0 = std::clamp(secToX(p0), rcStage.left + 8.0f, rcStage.right - 8.0f);
+            float x1 = std::clamp(secToX(p1), rcStage.left + 8.0f, rcStage.right - 8.0f);
+            uint32_t c = kEffectMeta[activeEffect].colorRGB;
+            if (x1 > x0 + 2.0f) {
+                g.setColour(colRGB(c, 0.14f));
+                g.fillRoundedRectangle(x0, midY - maxAmp - 4.0f, x1 - x0, maxAmp * 2.0f + 8.0f, 5.0f);
+                g.setColour(colRGB(c, 0.45f));
+                g.drawRoundedRectangle(x0, midY - maxAmp - 4.0f, x1 - x0, maxAmp * 2.0f + 8.0f, 5.0f, 1.0f);
+                fillFeatheredRegion(g, wavePg, x0, x1, midY - maxAmp - 2.0f, midY + maxAmp + 2.0f, { c }, midY, maxAmp, timeSec, 0.96f);
+            }
+            float cx = secToX(dragCurSec);
+            g.setColour(colRGB(c, 0.22f)); g.drawLine(cx, rcStage.top + 18.0f, cx, rcStage.bottom - 38.0f, 10.0f);
+            g.setColour(colRGB(c, 0.85f)); g.drawLine(cx, rcStage.top + 18.0f, cx, rcStage.bottom - 38.0f, 2.0f);
+        }
+
+        if (hitFlash > 0.01f) {
+            g.setColour(colRGB(hitFlashCol, hitFlash * 0.24f));
+            g.drawLine(hitFlashX, rcStage.top + 16.0f, hitFlashX, rcStage.bottom - 24.0f, 16.0f * hitFlash);
+            g.setColour(colRGB(hitFlashCol, hitFlash * 0.72f));
+            g.drawLine(hitFlashX, rcStage.top + 16.0f, hitFlashX, rcStage.bottom - 24.0f, 4.0f * hitFlash);
+        }
+
+        // Playhead
+        if (engine->getCapturedFrames() > 0 || capNow) {
+            double phSec = static_cast<double>(engine->getPlayhead()) / engine->getSampleRate();
+            float px = secToX(phSec);
+            if (px >= rcStage.left + 8.0f && px <= rcStage.right - 8.0f) {
+                juce::Colour phCol = capNow ? colRGB(0xFF425A, 0.96f) : colF(1.0f, 1.0f, 1.0f, 0.95f);
+                g.setColour(capNow ? colRGB(0xFF425A, 0.28f) : colF(1.0f, 1.0f, 1.0f, 0.16f));
+                g.drawLine(px, rcStage.top + 16.0f, px, rcStage.bottom - 24.0f, 8.0f);
+                g.setColour(phCol);
+                g.drawLine(px, rcStage.top + 16.0f, px, rcStage.bottom - 24.0f, 1.8f);
+                juce::Path capPg;
+                capPg.startNewSubPath(px - 4.5f, rcStage.top + 8.0f);
+                capPg.lineTo(px + 4.5f, rcStage.top + 8.0f);
+                capPg.lineTo(px + 4.5f, rcStage.top + 13.0f);
+                capPg.lineTo(px,        rcStage.top + 17.5f);
+                capPg.lineTo(px - 4.5f, rcStage.top + 13.0f);
+                capPg.closeSubPath();
+                g.fillPath(capPg);
+            }
+        }
+
+        // Region Horizontal Pills
+        pillHits.clear();
+        float laneRight[4] = { -1e6f, -1e6f, -1e6f, -1e6f };
+        for (const auto& rg : regs) {
+            float x0 = std::clamp(secToX(rg.startSec), rcStage.left + 10.0f, rcStage.right - 10.0f);
+            float x1 = std::clamp(secToX(rg.endSec),   rcStage.left + 10.0f, rcStage.right - 10.0f);
+            if (x1 <= x0 + 2.0f) continue;
+
+            uint32_t c = kEffectMeta[rg.effectId].colorRGB;
+            bool isSel = (rg.id == selRegId);
+            bool compactIconOnly = (!isSel && (x1 - x0) < 58.0f);
+            float spanW = isSel ? std::max(86.0f, x1 - x0) : (compactIconOnly ? std::max(28.0f, x1 - x0) : (x1 - x0));
+            float pillX0 = std::clamp(x0 + (x1 - x0) * 0.5f - spanW * 0.5f, rcStage.left + 12.0f, rcStage.right - 12.0f - spanW);
+            int lane = 0;
+            for (; lane < 3; ++lane) if (pillX0 >= laneRight[lane] + 6.0f) break;
+            laneRight[lane] = pillX0 + spanW;
+            float pillY = rcStage.bottom - 58.0f - lane * 20.0f;
+            RectF rcPill{ pillX0, pillY, pillX0 + spanW, pillY + 15.0f };
+
+            drawAcrylicKey3D(g, rcPill, 7.5f, c, true, false, false, 0.96f);
+            PillHit hit; hit.regionId = rg.id; hit.rcPill = rcPill;
+
+            if (isSel) {
+                float usableSpan = std::max(1.0f, x1 - x0);
+                float durMs = std::max(10.0f, static_cast<float>((rg.endSec - rg.startSec) * 1000.0));
+                float finPx  = std::clamp(usableSpan * (rg.fadeInMs  / durMs), 4.0f, usableSpan * 0.46f);
+                float foutPx = std::clamp(usableSpan * (rg.fadeOutMs / durMs), 4.0f, usableSpan * 0.46f);
+                g.setColour(colRGB(c, 0.95f));
+                g.drawLine(x0, rcStage.top + 24.0f, x0, pillY + 7.0f, 1.8f);
+                g.drawLine(x1, rcStage.top + 24.0f, x1, pillY + 7.0f, 1.8f);
+                g.setColour(colRGB(c, 0.45f));
+                g.drawLine(x0, rcStage.top + 48.0f, x0 + finPx, rcStage.top + 26.0f, 1.4f);
+                g.drawLine(x1 - foutPx, rcStage.top + 26.0f, x1, rcStage.top + 48.0f, 1.4f);
+
+                hit.rcFadeInHandle  = { x0 + finPx - 5.0f,  rcStage.top + 22.0f, x0 + finPx + 5.0f,  rcStage.top + 32.0f };
+                hit.rcFadeOutHandle = { x1 - foutPx - 5.0f, rcStage.top + 22.0f, x1 - foutPx + 5.0f, rcStage.top + 32.0f };
+                for (const auto& fh : { hit.rcFadeInHandle, hit.rcFadeOutHandle }) {
+                    g.setColour(colRGB(c, 0.96f)); g.fillRoundedRectangle(fh.j(), 4.5f);
+                    g.setColour(colF(0.04f, 0.03f, 0.08f, 1.0f)); g.drawRoundedRectangle(fh.j(), 4.5f, 1.0f);
+                }
+
+                hit.rcLeftHandle  = { x0 - 9.0f, midY - 14.0f, x0 + 5.0f, midY + 14.0f };
+                hit.rcRightHandle = { x1 - 5.0f, midY - 14.0f, x1 + 9.0f, midY + 14.0f };
+                drawAcrylicKey3D(g, hit.rcLeftHandle,  4.5f, c, true, false, false, 0.96f);
+                drawAcrylicKey3D(g, hit.rcRightHandle, 4.5f, c, true, false, false, 0.96f);
+                drawTextFit(g, "<", hit.rcLeftHandle,  10.0f, true, colF(0.04f, 0.03f, 0.08f, 1.0f));
+                drawTextFit(g, ">", hit.rcRightHandle, 10.0f, true, colF(0.04f, 0.03f, 0.08f, 1.0f));
+
+                drawTextFit(g, kEffectMeta[rg.effectId].name, { rcPill.left + 8.0f, rcPill.top, rcPill.right - 20.0f, rcPill.bottom },
+                            10.0f, true, colF(0.04f, 0.03f, 0.08f, 1.0f), juce::Justification::centredLeft);
+                hit.rcCloseBtn = { rcPill.right - 16.0f, rcPill.top + 1.5f, rcPill.right - 2.0f, rcPill.bottom - 1.5f };
+                g.setColour(colF(0.04f, 0.03f, 0.08f, 0.85f));
+                g.fillRoundedRectangle(hit.rcCloseBtn.j(), 6.0f);
+                drawTextFit(g, "x", hit.rcCloseBtn, 9.5f, true, colF(1, 1, 1, 1));
+            } else if (compactIconOnly) {
+                drawEffectIcon(g, rg.effectId, rcPill.cx(), rcPill.cy(), 11.0f, colF(0.04f, 0.03f, 0.08f, 1.0f));
+            } else {
+                drawTextFit(g, kEffectMeta[rg.effectId].name, { rcPill.left + 8.0f, rcPill.top, rcPill.right - 8.0f, rcPill.bottom },
+                            10.0f, true, colF(0.04f, 0.03f, 0.08f, 1.0f), juce::Justification::centredLeft);
+            }
+            pillHits.push_back(hit);
+        }
+
+        updateAndDrawParticles(g, dtSec);
+
+        if (capNow) {
+            drawTextFit(g, "Up to 3 minutes", { rcStage.left, rcStage.bottom - 32.0f, rcStage.right, rcStage.bottom - 10.0f },
+                        11.5f, false, colF(0.95f, 0.65f, 0.72f, 0.92f));
+        } else if (selRegId >= 0) {
+            drawTextFit(g, "Drag its ends to change the length", { rcStage.left, rcStage.bottom - 32.0f, rcStage.right, rcStage.bottom - 10.0f },
+                        10.5f, true, colF(0.68f, 0.66f, 0.82f, 0.9f));
+        } else if (regs.empty()) {
+            bool hasAudio = (engine->getCapturedFrames() > 0);
+            juce::String msg = hasAudio
+                ? "Pick a colour above, then paint it on a word"
+                : "Press Capture to record vocals  \xe2\x80\xa2  or drop an audio file here";
+            drawTextFit(g, msg, { rcStage.left, rcStage.bottom - 32.0f, rcStage.right, rcStage.bottom - 10.0f },
+                        10.5f, true, colF(0.72f, 0.70f, 0.84f, 0.9f));
+            if (hasAudio) {
+                drawAcrylicKey3D(g, rcSurpriseBtn, 14.0f, brushRGB, false, hoverBtn == 20, pressedBtn == 20, 0.94f);
+                drawTextFit(g, "Surprise me", shiftBtn(rcSurpriseBtn, 20), 11.0f, true, colF(0.96f, 0.94f, 1.0f, 1.0f));
+            }
+        }
+
+        drawAcrylicKey3D(g, rcZoomOut, 13.0f, 0x8A6BFF, false, hoverBtn == 10, pressedBtn == 10, 0.94f);
+        drawTextFit(g, "-", shiftBtn(rcZoomOut, 10), 14.0f, true, colF(0.95f, 0.95f, 1.0f, 1.0f));
+        drawAcrylicKey3D(g, rcZoomIn, 13.0f, 0x8A6BFF, false, hoverBtn == 11, pressedBtn == 11, 0.94f);
+        drawTextFit(g, "+", shiftBtn(rcZoomIn, 11), 14.0f, true, colF(0.95f, 0.95f, 1.0f, 1.0f));
+        drawAcrylicKey3D(g, rcZoomFit, 13.0f, 0x8A6BFF, false, hoverBtn == 12, pressedBtn == 12, 0.94f);
+        {
+            RectF rZf = shiftBtn(rcZoomFit, 12);
+            float cx = rZf.cx(), cy = rZf.cy(), r = 4.4f;
+            g.setColour(colF(0.92f, 0.92f, 0.98f, 1.0f));
+            g.drawLine(cx - r, cy - r, cx - r + 2.8f, cy - r, 1.3f); g.drawLine(cx - r, cy - r, cx - r, cy - r + 2.8f, 1.3f);
+            g.drawLine(cx + r, cy - r, cx + r - 2.8f, cy - r, 1.3f); g.drawLine(cx + r, cy - r, cx + r, cy - r + 2.8f, 1.3f);
+            g.drawLine(cx - r, cy + r, cx - r + 2.8f, cy + r, 1.3f); g.drawLine(cx - r, cy + r, cx - r, cy + r - 2.8f, 1.3f);
+            g.drawLine(cx + r, cy + r, cx + r - 2.8f, cy + r, 1.3f); g.drawLine(cx + r, cy + r, cx + r, cy + r - 2.8f, 1.3f);
+        }
+
+        bool overStageWidget = rcZoomOut.contains(mouseX, mouseY) || rcZoomIn.contains(mouseX, mouseY) || rcZoomFit.contains(mouseX, mouseY);
+        if (engine->getCapturedFrames() > 0 && regs.empty() && rcSurpriseBtn.contains(mouseX, mouseY)) overStageWidget = true;
+        for (const auto& ph : pillHits) {
+            if (ph.rcPill.contains(mouseX, mouseY) || ph.rcLeftHandle.contains(mouseX, mouseY) ||
+                ph.rcRightHandle.contains(mouseX, mouseY) || ph.rcCloseBtn.contains(mouseX, mouseY)) {
+                overStageWidget = true; break;
+            }
+        }
+        if (openPopup == PopupKind::None && activeEffect >= 0 && rcStage.contains(mouseX, mouseY) && !overStageWidget && !showHelpModal && !showSettingsModal) {
+            uint32_t bc = kEffectMeta[activeEffect].colorRGB;
+            if (engine->getCapturedFrames() > 0 && dragMode == DragMode::None) {
+                g.setColour(colRGB(bc, 0.16f)); g.drawLine(mouseX, rcStage.top + 20.0f, mouseX, rcStage.bottom - 38.0f, 10.0f);
+                g.setColour(colRGB(bc, 0.72f)); g.drawLine(mouseX, rcStage.top + 20.0f, mouseX, rcStage.bottom - 38.0f, 1.5f);
+            }
+            drawPaintbrush(g, mouseX, mouseY, bc);
+        }
+        g.restoreState();
+    }
+
+    // 4. Bottom Inspector
+    g.setColour(colF(0.072f, 0.052f, 0.125f, 1.0f));
+    g.fillRoundedRectangle(rcInspector.j(), 14.0f);
+    g.setColour((effInspector >= 0) ? colRGB(brushRGB, 0.70f) : colF(0.25f, 0.21f, 0.38f, 0.8f));
+    g.drawRoundedRectangle(rcInspector.j(), 14.0f, 1.4f);
+
+    if (effInspector < 0) {
+        inspSlots.clear();
+        drawTextFit(g, "Click a highlight to change it", rcInspector, 11.5f, false, colF(0.68f, 0.66f, 0.80f, 0.9f));
+    } else {
+        g.saveState();
+        juce::Path clipInsp; clipInsp.addRoundedRectangle(rcInspector.j(), 14.0f);
+        g.reduceClipRegion(clipInsp);
+        drawEllipticalRadialGlow(g, rcInspector.left + 84.0f, rcInspector.top + 30.0f, 240.0f, 110.0f,
+                                 colRGB(brushRGB, 0.16f), colRGB(brushRGB, 0.0f));
+        g.restoreState();
+
+        drawEffectIcon(g, effInspector, rcInspector.left + 36.0f, rcInspector.top + 30.0f, 22.0f, colRGB(brushRGB));
+        drawAcrylicKey3D(g, rcMoreBtn, 11.0f, brushRGB, false, hoverBtn == 15, pressedBtn == 15, 0.94f);
+        drawTextFit(g, "More v", shiftBtn(rcMoreBtn, 15), 10.5f, true, colF(0.95f, 0.94f, 1.0f, 1.0f));
+
+        drawTextFit(g, kEffectMeta[effInspector].name, { rcInspector.left + 22.0f, rcInspector.top + 52.0f, rcInspector.left + 200.0f, rcInspector.top + 76.0f },
+                    16.0f, true, colF(0.98f, 0.97f, 1.0f, 1.0f), juce::Justification::centredLeft);
+        drawTextFit(g, kEffectMeta[effInspector].desc, { rcInspector.left + 22.0f, rcInspector.top + 76.0f, rcInspector.left + 210.0f, rcInspector.top + 96.0f },
+                    10.5f, true, colF(0.62f, 0.60f, 0.76f, 1.0f), juce::Justification::centredLeft);
+
+        EffectParams ep = engine->getActiveParams(selRegId, effInspector);
+        buildInspectorSlots(effInspector, ep);
+        for (const auto& s : inspSlots) {
+            if (s.isDropdown) drawDropdownPill(g, s, brushRGB);
+            else drawKnob(g, s, brushRGB);
+        }
+
+        drawAcrylicKey3D(g, rcHearBtn, 16.0f, brushRGB, false, hoverBtn == 16, pressedBtn == 16, 0.94f);
+        drawTextFit(g, juce::CharPointer_UTF8("\xe2\x99\xaa  Hear it"), shiftBtn(rcHearBtn, 16), 13.0f, true,
+                    colF(0.97f, 0.96f, 1.0f, selRegId >= 0 ? 1.0f : 0.45f));
+
+        drawAcrylicKey3D(g, rcDupBtn, 10.0f, 0x8F6BF0, false, hoverBtn == 17, pressedBtn == 17, 0.94f);
+        drawTextFit(g, juce::CharPointer_UTF8("\xe2\xa7\x89"), shiftBtn(rcDupBtn, 17), 13.0f, true,
+                    colF(0.94f, 0.93f, 1.0f, selRegId >= 0 ? 1.0f : 0.4f));
+
+        drawAcrylicKey3D(g, rcDelBtn, 10.0f, 0xFF3E4D, false, hoverBtn == 18, pressedBtn == 18, 0.94f);
+        drawTextFit(g, juce::CharPointer_UTF8("\xe2\x9c\x95"), shiftBtn(rcDelBtn, 18), 13.0f, true,
+                    colRGB(0xFF5A68, selRegId >= 0 ? 1.0f : 0.42f));
+    }
+
+    // 5. Floating Overlays
+    if (openPopup != PopupKind::None && !popupItems.empty()) {
+        g.setColour(colF(0.085f, 0.065f, 0.155f, 0.98f));
+        g.fillRoundedRectangle(rcPopupBox.j(), 10.0f);
+        g.setColour(colF(0.38f, 0.34f, 0.56f, 0.95f));
+        g.drawRoundedRectangle(rcPopupBox.j(), 10.0f, 1.2f);
+        drawTextFit(g, popupTitle, { rcPopupBox.left + 10.0f, rcPopupBox.top + 4.0f, rcPopupBox.right - 10.0f, rcPopupBox.top + 24.0f },
+                    10.0f, true, colF(0.60f, 0.58f, 0.74f, 1.0f), juce::Justification::centredLeft);
+
+        EffectParams ep = engine->getActiveParams(selRegId, effInspector);
+        int activeIdx = (openPopup == PopupKind::DropA) ? ep.dropA : ((openPopup == PopupKind::DropB) ? ep.dropB : -1);
+        for (size_t i = 0; i < popupItems.size(); ++i) {
+            const auto& pi = popupItems[i];
+            bool hov = (hoverPopupIdx == static_cast<int>(i));
+            bool act = (activeIdx == pi.index);
+            if (hov || act) {
+                g.setColour(hov ? colRGB(brushRGB, 0.30f) : colRGB(brushRGB, 0.14f));
+                g.fillRoundedRectangle(pi.rc.j(), 5.0f);
+            }
+            std::string rowTxt = act ? ("* " + pi.text) : ("   " + pi.text);
+            drawTextFit(g, rowTxt, { pi.rc.left + 6.0f, pi.rc.top, pi.rc.right - 4.0f, pi.rc.bottom },
+                        10.5f, true, act ? colF(1, 1, 1, 1) : colF(0.84f, 0.82f, 0.94f, 1.0f), juce::Justification::centredLeft);
+        }
+    }
+
+    if (canDragOut && rcDragOut.contains(mouseX, mouseY) && openPopup == PopupKind::None) {
+        RectF rcTip{ rcDragOut.left - 4.0f, rcDragOut.bottom + 4.0f, rcDragOut.right, rcDragOut.bottom + 24.0f };
+        g.setColour(colF(0.09f, 0.07f, 0.16f, 0.96f)); g.fillRoundedRectangle(rcTip.j(), 6.0f);
+        g.setColour(colF(0.45f, 0.40f, 0.65f, 0.9f)); g.drawRoundedRectangle(rcTip.j(), 6.0f, 1.0f);
+        drawTextFit(g, "Drop at bar " + juce::String(engine->getCaptureStartBar()), rcTip, 10.5f, true, colF(0.95f, 0.95f, 1.0f, 1.0f));
+    }
+
+    if (showHelpModal) {
+        RectF box{ kUiWidth * 0.5f - 220.0f, kUiHeight * 0.5f - 104.0f, kUiWidth * 0.5f + 220.0f, kUiHeight * 0.5f + 104.0f };
+        g.setColour(colF(0.08f, 0.06f, 0.15f, 0.97f)); g.fillRoundedRectangle(box.j(), 14.0f);
+        g.setColour(colRGB(0xA066FF, 0.9f)); g.drawRoundedRectangle(box.j(), 14.0f, 1.4f);
+        drawTextFit(g, "VoxPaint Guide  -  Team Audio Wave", { box.left, box.top + 14.0f, box.right, box.top + 42.0f }, 15.0f, true, colF(1, 1, 1, 1));
+        g.setFont(juce::Font(juce::FontOptions(12.0f)));
+        g.setColour(colF(0.86f, 0.85f, 0.96f, 1.0f));
+        g.drawMultiLineText(
+            "1. Press Capture to record or drop a WAV/AIFF/FLAC/OGG file\n"
+            "2. Pick an effect card & click a word (or drag across phrases)\n"
+            "3. Drag < > handles to resize, top dots for Fades, Right-click erases\n"
+            "4. Keys: Space Play  |  Ctrl/Cmd+Z/Y/D Undo/Redo/Dup  |  S Snap  |  B Bypass",
+            static_cast<int>(box.left + 20.0f), static_cast<int>(box.top + 60.0f), static_cast<int>(box.w() - 40.0f));
+    } else if (showSettingsModal) {
+        RectF box{ kUiWidth * 0.5f - 190.0f, kUiHeight * 0.5f - 142.0f, kUiWidth * 0.5f + 190.0f, kUiHeight * 0.5f + 142.0f };
+        g.setColour(colF(0.08f, 0.06f, 0.15f, 0.98f)); g.fillRoundedRectangle(box.j(), 14.0f);
+        g.setColour(colRGB(0x8F68FF, 0.9f)); g.drawRoundedRectangle(box.j(), 14.0f, 1.4f);
+        drawTextFit(g, "Settings  &  DAW Sync", { box.left, box.top + 12.0f, box.right, box.top + 38.0f }, 15.0f, true, colF(1, 1, 1, 1));
+        const char* snapNames[4] = { "OFF", "1/4 Beat", "1/8 Beat", "1/16 Beat" };
+        auto row = [&](float y0, float y1, const juce::String& t, juce::Colour col) {
+            drawTextFit(g, t, { box.left + 24.0f, y0, box.right - 24.0f, y1 }, 12.0f, false, col, juce::Justification::centredLeft);
+        };
+        row(box.top + 44.0f,  box.top + 72.0f,  juce::String(engine->isHostSyncBpm() ? "[ON] " : "[OFF] ") + "Host BPM Sync", colF(0.95f, 0.95f, 1.0f, 1.0f));
+        row(box.top + 74.0f,  box.top + 102.0f, juce::String(engine->isLoopPlayback() ? "[ON] " : "[OFF] ") + "Loop Playback", colF(0.95f, 0.95f, 1.0f, 1.0f));
+        row(box.top + 104.0f, box.top + 132.0f, juce::String(engine->isWithSongMode() ? "[ON] Mode: With song" : "[OFF] Mode: Solo"), colF(0.95f, 0.95f, 1.0f, 1.0f));
+        row(box.top + 134.0f, box.top + 162.0f, juce::String(engine->isFollowHostTransport() ? "[ON] " : "[OFF] ") + "Follow DAW Playhead", colF(0.95f, 0.95f, 1.0f, 1.0f));
+        row(box.top + 164.0f, box.top + 192.0f, juce::String(engine->isExportMixMode() ? "[MIX] Drag out: Full Wet+Dry Mix" : "[STEMS] Drag out: Separate Effect Stems"), colRGB(0xA066FF, 1.0f));
+        row(box.top + 194.0f, box.top + 222.0f, juce::String(engine->isExport24Bit() ? "[24B] WAV Format: 24-bit PCM" : "[32F] WAV Format: 32-bit Float"), colRGB(0x12D0F5, 1.0f));
+        row(box.top + 224.0f, box.top + 252.0f, juce::String("[SNAP] Beat Grid: ") + snapNames[engine->getSnapMode()], colF(0.95f, 0.92f, 1.0f, 1.0f));
+
+        char sMix[96];
+        std::snprintf(sMix, sizeof(sMix), "VST3/AU Auto  |  Wet %d%%  |  Dry %d%%  |  Trim %+.1f dB",
+                      static_cast<int>(std::round(engine->getMasterWetMix() * 100.0f)),
+                      static_cast<int>(std::round(engine->getMasterDryGain() * 100.0f)),
+                      engine->getMasterOutTrimDb());
+        drawTextFit(g, sMix, { box.left + 16.0f, box.top + 254.0f, box.right - 16.0f, box.bottom - 6.0f },
+                    10.5f, true, colF(0.68f, 0.64f, 0.84f, 0.92f));
+    }
+}
+
+void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams&) {
+    popupItems.clear();
+    rcPopupBox = {};
+    if (kind == PopupKind::None || eff < 0 || eff >= kNumEffects) return;
+
+    std::vector<std::string> labels;
+    float anchorX = 0, anchorY = 0;
+    if (kind == PopupKind::MorePresets) {
+        popupTitle = "FULL-SONG RANDOM & USER PRESETS";
+        labels = {
+            "Default FX",
+            "Subtle / Tight",
+            "Wide / Lush",
+            "Extreme",
+            "Apply to All Phrases",
+            "Random Full-Song Presets",
+            "Studio Intro + End Throw",
+            "Radio Start -> Wide Drop",
+            "Stereo Pan & Throw Hook",
+            "Angel Prism Choir Stack",
+            "Trap Stutter & End Brake",
+            "Whisper Phone & Icy End",
+            "Cyber Warp & Chop Flow",
+            "Dream Pop Backverb Swells",
+            "Club Chop & Octaves Bounce",
+            "Lo-Fi Nostalgia & Brake",
+            "Rich Choir & Motion",
+            "Save User Chain Preset"
+        };
+        cachedUserPresets.clear();
+        if (engine) {
+            auto allUps = engine->listUserPresets();
+            size_t startIdx = (allUps.size() > 3) ? (allUps.size() - 3) : 0;
+            for (size_t i = startIdx; i < allUps.size(); ++i) {
+                cachedUserPresets.push_back(allUps[i]);
+                labels.push_back("* " + allUps[i]);
+            }
+        }
+        anchorX = rcMoreBtn.left;
+        anchorY = rcMoreBtn.top;
+    } else {
+        int targetSlot = (kind == PopupKind::DropA) ? 0 : 1;
+        const InspectorSlot* found = nullptr;
+        for (const auto& s : inspSlots) if (s.isDropdown && s.slotId == targetSlot) { found = &s; break; }
+        if (!found) return;
+        anchorX = found->rc.left - 8.0f;
+        anchorY = found->rc.top;
+        if (eff == kBackverb && targetSlot == 0)      { popupTitle = "LENGTH";  for (const auto& d : kBackverbLens)   labels.emplace_back(d.label); }
+        else if (eff == kBackverb && targetSlot == 1) { popupTitle = "TREMOLO"; for (const auto& d : kTremoloRates)   labels.emplace_back(d.label); }
+        else if (eff == kStutterVox && targetSlot == 0){ popupTitle = "REPEATS"; for (const auto& d : kStutterRepeats) labels.emplace_back(d.label); }
+        else if (eff == kStutterVox && targetSlot == 1){ popupTitle = "RATE";    for (const auto& d : kStutterRates)   labels.emplace_back(d.label); }
+        else if (eff == kThrowVox && targetSlot == 0) { popupTitle = "TIME";    for (const auto& d : kThrowTimes)     labels.emplace_back(d.label); }
+        else if (eff == kTapeStop && targetSlot == 0) { popupTitle = "SPEED";   for (const auto& d : kTapeLens)       labels.emplace_back(d.label); }
+        else if (eff == kChop && targetSlot == 0)     { popupTitle = "PATTERN"; for (const auto& d : kChopPatterns)   labels.emplace_back(d.label); }
+        else if (eff == kChop && targetSlot == 1)     { popupTitle = "RATE";    for (const auto& d : kChopRates)      labels.emplace_back(d.label); }
+        else if (eff == kRise && targetSlot == 0)     { popupTitle = "CLIMB";   for (const auto& d : kRisePitches)    labels.emplace_back(d.label); }
+        else if (eff == kWarp && targetSlot == 0)     { popupTitle = "MODE";    for (const auto& d : kWarpModes)      labels.emplace_back(d.label); }
+        else if (eff == kPanning && targetSlot == 0)  { popupTitle = "MODE";    for (const auto& d : kPanModes)       labels.emplace_back(d.label); }
+        else if (eff == kPanning && targetSlot == 1)  { popupTitle = "RATE";    for (const auto& d : kPanRates)       labels.emplace_back(d.label); }
+        else if (eff == kPrism && targetSlot == 0)    { popupTitle = "CHORD";   for (const auto& d : kPrismChords)    labels.emplace_back(d.label); }
+    }
+    if (labels.empty()) return;
+
+    float itemH = (kind == PopupKind::MorePresets) ? 18.0f : ((labels.size() > 8) ? 19.0f : 23.0f);
+    float boxW  = (kind == PopupKind::MorePresets) ? 216.0f : 124.0f;
+    float boxH  = 26.0f + labels.size() * itemH + 8.0f;
+    float bx0   = std::clamp(anchorX, 18.0f, static_cast<float>(kUiWidth) - boxW - 18.0f);
+    float by1   = anchorY - 6.0f;
+    float by0   = std::max(16.0f, by1 - boxH);
+    rcPopupBox  = { bx0, by0, bx0 + boxW, by0 + boxH };
+
+    for (size_t i = 0; i < labels.size(); ++i) {
+        PopupItem pi;
+        pi.text = labels[i];
+        pi.index = static_cast<int>(i);
+        float iy = by0 + 26.0f + i * itemH;
+        pi.rc = { bx0 + 4.0f, iy, bx0 + boxW - 4.0f, iy + itemH };
+        popupItems.push_back(pi);
+    }
+}
+
+void VoxPaintEditor::applyPopupSelection(int idx) {
+    int selId = engine->getSelectedRegionId();
+    int eff = effectiveInspectorEffect();
+    if (eff < 0) return;
+    if (openPopup == PopupKind::MorePresets) {
+        if (idx <= 3) {
+            engine->updateRegionParams(selId, eff, makePresetFlavor(eff, idx));
+        } else if (idx == 4) {
+            engine->applyEffectToAllWords(eff);
+        } else if (idx == 5) {
+            engine->applyRandomSongPreset();
+            viewStartSec = 0.0;
+            viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+            PaintRegion pr;
+            if (engine->getRegionById(engine->getSelectedRegionId(), pr)) {
+                activeEffect = pr.effectId;
+                if (rcTabs[activeEffect].left < rcCarousel.left - 4.0f) tabTarget = std::max(0.0f, tabTarget - 199.5f);
+                else if (rcTabs[activeEffect].right > rcCarousel.right + 4.0f) tabTarget = std::min(maxTabScroll, tabTarget + 199.5f);
+            }
+        } else if (idx >= 6 && idx <= 16) {
+            engine->applySongPreset(idx - 5);
+            viewStartSec = 0.0;
+            viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+            PaintRegion pr;
+            if (engine->getRegionById(engine->getSelectedRegionId(), pr)) {
+                activeEffect = pr.effectId;
+                if (rcTabs[activeEffect].left < rcCarousel.left - 4.0f) tabTarget = std::max(0.0f, tabTarget - 199.5f);
+                else if (rcTabs[activeEffect].right > rcCarousel.right + 4.0f) tabTarget = std::min(maxTabScroll, tabTarget + 199.5f);
+            }
+        } else if (idx == 17) {
+            std::string savedName;
+            engine->saveUserChainPreset(eff, savedName);
+        } else if (idx >= 18) {
+            size_t ui = static_cast<size_t>(idx - 18);
+            if (ui < cachedUserPresets.size() && engine->loadUserPreset(cachedUserPresets[ui])) {
+                viewStartSec = 0.0;
+                viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+                PaintRegion pr;
+                if (engine->getRegionById(engine->getSelectedRegionId(), pr)) {
+                    activeEffect = pr.effectId;
+                    if (rcTabs[activeEffect].left < rcCarousel.left - 4.0f) tabTarget = std::max(0.0f, tabTarget - 199.5f);
+                    else if (rcTabs[activeEffect].right > rcCarousel.right + 4.0f) tabTarget = std::min(maxTabScroll, tabTarget + 199.5f);
+                }
+            }
+        }
+        openPopup = PopupKind::None;
+        popupItems.clear();
+        return;
+    }
+    EffectParams p = engine->getActiveParams(selId, eff);
+    if (openPopup == PopupKind::DropA) p.dropA = idx;
+    else if (openPopup == PopupKind::DropB) p.dropB = idx;
+    engine->updateRegionParams(selId, eff, p);
+    openPopup = PopupKind::None;
+    popupItems.clear();
+}
+
+void VoxPaintEditor::selectEffectTab(int idx) {
+    activeEffect = idx;
+    rippleTab = idx;
+    rippleProg = 0.0f;
+    if (engine) engine->setSelectedRegionId(-1);
+    updateLayout();
+}
+
+void VoxPaintEditor::updateHoverBtn(float x, float y) {
+    if (rcCapture.contains(x, y)) hoverBtn = 1;
+    else if (rcPlay.contains(x, y)) hoverBtn = 2;
+    else if (rcDragOut.contains(x, y)) hoverBtn = 5;
+    else if (rcUndo.contains(x, y)) hoverBtn = 6;
+    else if (rcRedo.contains(x, y)) hoverBtn = 7;
+    else if (rcClear.contains(x, y)) hoverBtn = 8;
+    else if (rcBpm.contains(x, y)) hoverBtn = 9;
+    else if (rcZoomOut.contains(x, y)) hoverBtn = 10;
+    else if (rcZoomIn.contains(x, y)) hoverBtn = 11;
+    else if (rcZoomFit.contains(x, y)) hoverBtn = 12;
+    else if (rcHelp.contains(x, y)) hoverBtn = 13;
+    else if (rcSettings.contains(x, y)) hoverBtn = 14;
+    else if (rcMoreBtn.contains(x, y)) hoverBtn = 15;
+    else if (rcHearBtn.contains(x, y)) hoverBtn = 16;
+    else if (rcDupBtn.contains(x, y)) hoverBtn = 17;
+    else if (rcDelBtn.contains(x, y)) hoverBtn = 18;
+    else if (rcSurpriseBtn.contains(x, y)) hoverBtn = 20;
+    else if (rcVibeBtn.contains(x, y)) hoverBtn = 21;
+    else if (rcBypassBtn.contains(x, y)) hoverBtn = 22;
+    else if (rcSnapBtn.contains(x, y)) hoverBtn = 23;
+    else if (rcSig.contains(x, y)) hoverBtn = 24;
+    else hoverBtn = 0;
+}
+
+void VoxPaintEditor::triggerDragOut() {
+    auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("VoxPaint_Out");
+    tempDir.createDirectory();
+    auto files = engine->exportStemsToDir(tempDir.getFullPathName().toStdString());
+    if (files.empty()) return;
+    juce::StringArray juceFiles;
+    for (const auto& f : files) juceFiles.add(juce::String::fromUTF8(f.c_str()));
+    performExternalDragDropOfFiles(juceFiles, false, this);
+}
+
+bool VoxPaintEditor::keyPressed(const juce::KeyPress& key) {
+    if (!engine) return false;
+    bool cmd = key.getModifiers().isCommandDown();
+    bool shift = key.getModifiers().isShiftDown();
+    int kc = key.getKeyCode();
+
+    if (kc == juce::KeyPress::spaceKey) { engine->togglePlaying(); repaint(); return true; }
+    if (cmd && (kc == 'z' || kc == 'Z')) { if (shift) engine->redo(); else engine->undo(); repaint(); return true; }
+    if (cmd && (kc == 'y' || kc == 'Y')) { engine->redo(); repaint(); return true; }
+    if (cmd && (kc == 'd' || kc == 'D')) { int sid = engine->getSelectedRegionId(); if (sid >= 0) engine->duplicateRegion(sid); repaint(); return true; }
+    if (kc == juce::KeyPress::deleteKey || kc == juce::KeyPress::backspaceKey) {
+        int sid = engine->getSelectedRegionId();
+        if (sid >= 0) engine->removeRegionById(sid);
+        repaint(); return true;
+    }
+    if (!cmd && (kc == 'b' || kc == 'B')) { processor.setBypassFromUi(!engine->isBypassed()); repaint(); return true; }
+    if (!cmd && (kc == 's' || kc == 'S')) { engine->setSnapMode((engine->getSnapMode() + 1) % 4); repaint(); return true; }
+    if (!cmd && (kc == 'l' || kc == 'L')) { engine->setLoopPlayback(!engine->isLoopPlayback()); repaint(); return true; }
+    return false;
+}
+
+void VoxPaintEditor::mouseMove(const juce::MouseEvent& e) {
+    auto pt = toLogical(e);
+    mouseX = pt.x; mouseY = pt.y;
+    updateHoverBtn(mouseX, mouseY);
+
+    hoverTab = -1;
+    if (rcCarousel.contains(mouseX, mouseY)) {
+        for (int i = 0; i < kNumEffects; ++i) if (rcTabs[i].contains(mouseX, mouseY)) { hoverTab = i; break; }
+    }
+    hoverPopupIdx = -1;
+    if (openPopup != PopupKind::None && rcPopupBox.contains(mouseX, mouseY)) {
+        for (size_t i = 0; i < popupItems.size(); ++i) if (popupItems[i].rc.contains(mouseX, mouseY)) { hoverPopupIdx = static_cast<int>(i); break; }
+    }
+
+    if (rcSig.contains(mouseX, mouseY)) {
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    } else {
+        bool overHandle = false;
+        for (const auto& ph : pillHits) {
+            if (ph.rcLeftHandle.contains(mouseX, mouseY) || ph.rcRightHandle.contains(mouseX, mouseY)) { overHandle = true; break; }
+        }
+        setMouseCursor(overHandle ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+    }
+    repaint();
+}
+
+void VoxPaintEditor::mouseExit(const juce::MouseEvent&) {
+    mouseX = -100.0f; mouseY = -100.0f;
+    hoverBtn = 0; hoverTab = -1; hoverPopupIdx = -1;
+    setMouseCursor(juce::MouseCursor::NormalCursor);
+    repaint();
+}
+
+void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
+    grabKeyboardFocus();
+    if (!engine) return;
+    auto pt = toLogical(e);
+    float x = pt.x, y = pt.y;
+    mouseX = x; mouseY = y;
+    downMouseX = x; downMouseY = y;
+    dragOutTriggered = false;
+    updateHoverBtn(x, y);
+    pressedBtn = hoverBtn;
+
+    if (e.mods.isPopupMenu()) {
+        if (rcPlay.contains(x, y)) { engine->setWithSongMode(!engine->isWithSongMode()); repaint(); return; }
+        if (rcStage.contains(x, y)) {
+            double s = xToSec(x);
+            auto regs = engine->getRegionsSnapshot();
+            for (size_t i = regs.size(); i-- > 0;) {
+                if (s >= regs[i].startSec && s <= regs[i].endSec) { engine->removeRegionById(regs[i].id); repaint(); return; }
+            }
+        }
+        return;
+    }
+
+    if (openPopup != PopupKind::None) {
+        if (rcPopupBox.contains(x, y)) {
+            for (const auto& pi : popupItems) if (pi.rc.contains(x, y)) { applyPopupSelection(pi.index); repaint(); return; }
+            return;
+        }
+        openPopup = PopupKind::None;
+        popupItems.clear();
+    }
+
+    if (showSettingsModal) {
+        RectF box{ kUiWidth * 0.5f - 190.0f, kUiHeight * 0.5f - 142.0f, kUiWidth * 0.5f + 190.0f, kUiHeight * 0.5f + 142.0f };
+        if (box.contains(x, y)) {
+            if (y < box.top + 72.0f)       engine->setHostSyncBpm(!engine->isHostSyncBpm());
+            else if (y < box.top + 102.0f) engine->setLoopPlayback(!engine->isLoopPlayback());
+            else if (y < box.top + 132.0f) engine->setWithSongMode(!engine->isWithSongMode());
+            else if (y < box.top + 162.0f) engine->setFollowHostTransport(!engine->isFollowHostTransport());
+            else if (y < box.top + 192.0f) engine->setExportMixMode(!engine->isExportMixMode());
+            else if (y < box.top + 222.0f) engine->setExport24Bit(!engine->isExport24Bit());
+            else if (y < box.top + 252.0f) engine->setSnapMode((engine->getSnapMode() + 1) % 4);
+        } else {
+            showSettingsModal = false;
+        }
+        repaint(); return;
+    }
+    if (showHelpModal) { showHelpModal = false; repaint(); return; }
+
+    if (rcSig.contains(x, y)) {
+        juce::URL("https://t.me/AudioWavePro").launchInDefaultBrowser();
+        return;
+    }
+
+    if (rcSnapBtn.contains(x, y))   { engine->setSnapMode((engine->getSnapMode() + 1) % 4); repaint(); return; }
+    if (rcVibeBtn.contains(x, y)) {
+        engine->applyRandomSongPreset();
+        viewStartSec = 0.0; viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+        PaintRegion pr;
+        if (engine->getRegionById(engine->getSelectedRegionId(), pr)) {
+            activeEffect = pr.effectId;
+            if (rcTabs[activeEffect].left < rcCarousel.left - 4.0f) tabTarget = std::max(0.0f, tabTarget - 199.5f);
+            else if (rcTabs[activeEffect].right > rcCarousel.right + 4.0f) tabTarget = std::min(maxTabScroll, tabTarget + 199.5f);
+        }
+        repaint(); return;
+    }
+    if (rcBypassBtn.contains(x, y)) { processor.setBypassFromUi(!engine->isBypassed()); repaint(); return; }
+    if (rcUndo.contains(x, y))      { engine->undo(); repaint(); return; }
+    if (rcRedo.contains(x, y))      { engine->redo(); repaint(); return; }
+    if (rcClear.contains(x, y))     { engine->clearAll(); activeEffect = -1; repaint(); return; }
+    if (rcHelp.contains(x, y))      { showHelpModal = !showHelpModal; repaint(); return; }
+    if (rcSettings.contains(x, y))  { showSettingsModal = !showSettingsModal; repaint(); return; }
+    if (rcBpm.contains(x, y)) {
+        dragMode = DragMode::BpmDrag;
+        knobStartY = y;
+        bpmStartVal = engine->getBpm();
+        return;
+    }
+
+    if (rcCapture.contains(x, y)) {
+        bool stopping = engine->isCapturing();
+        engine->toggleCapture();
+        viewStartSec = 0.0;
+        if (stopping) viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+        repaint(); return;
+    }
+    if (rcPlay.contains(x, y)) { engine->togglePlaying(); repaint(); return; }
+    if (rcDragOut.contains(x, y)) { return; }
+
+    if (tabScroll > 2.0f && rcScrollLeft.contains(x, y)) {
+        tabTarget = std::max(0.0f, tabTarget - 199.5f); repaint(); return;
+    }
+    if (tabScroll < maxTabScroll - 2.0f && rcScrollRight.contains(x, y)) {
+        tabTarget = std::min(maxTabScroll, tabTarget + 199.5f); repaint(); return;
+    }
+    if (rcCarousel.contains(x, y)) {
+        for (int i = 0; i < kNumEffects; ++i) if (rcTabs[i].contains(x, y)) { selectEffectTab(i); repaint(); return; }
+        return;
+    }
+
+    if (rcZoomOut.contains(x, y) && engine->getCapturedFrames() > 0) {
+        double capDur = std::max(1.0, engine->getCaptureSeconds());
+        viewDurSec = std::clamp(viewDurSec * 1.35, 0.6, capDur);
+        viewStartSec = std::clamp(viewStartSec, 0.0, std::max(0.0, capDur - viewDurSec));
+        repaint(); return;
+    }
+    if (rcZoomIn.contains(x, y) && engine->getCapturedFrames() > 0) {
+        double mid = viewStartSec + viewDurSec * 0.5;
+        viewDurSec = std::max(0.6, viewDurSec * 0.72);
+        viewStartSec = std::max(0.0, mid - viewDurSec * 0.5);
+        repaint(); return;
+    }
+    if (rcZoomFit.contains(x, y) && engine->getCapturedFrames() > 0) {
+        viewStartSec = 0.0; viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+        repaint(); return;
+    }
+
+    if (rcStage.contains(x, y)) {
+        if (rcMeterBox.contains(x, y)) { engine->resetClip(); repaint(); return; }
+        if (engine->getCapturedFrames() > 0 && engine->getRegionsSnapshot().empty() && rcSurpriseBtn.contains(x, y)) {
+            engine->applySongPreset(0);
+            viewStartSec = 0.0; viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+            repaint(); return;
+        }
+        for (size_t i = pillHits.size(); i-- > 0;) {
+            const auto& ph = pillHits[i];
+            if (ph.rcFadeInHandle.w() > 0.0f && ph.rcFadeInHandle.contains(x, y)) {
+                PaintRegion rg;
+                if (engine->getRegionById(ph.regionId, rg)) {
+                    engine->pushUndoSnapshot();
+                    dragMode = DragMode::FadeIn; dragRegionId = ph.regionId;
+                    origStartSec = rg.startSec; origEndSec = rg.endSec;
+                    origFadeInMs = rg.fadeInMs; origFadeOutMs = rg.fadeOutMs;
+                    return;
+                }
+            }
+            if (ph.rcFadeOutHandle.w() > 0.0f && ph.rcFadeOutHandle.contains(x, y)) {
+                PaintRegion rg;
+                if (engine->getRegionById(ph.regionId, rg)) {
+                    engine->pushUndoSnapshot();
+                    dragMode = DragMode::FadeOut; dragRegionId = ph.regionId;
+                    origStartSec = rg.startSec; origEndSec = rg.endSec;
+                    origFadeInMs = rg.fadeInMs; origFadeOutMs = rg.fadeOutMs;
+                    return;
+                }
+            }
+            if (ph.rcCloseBtn.w() > 0.0f && ph.rcCloseBtn.contains(x, y)) { engine->removeRegionById(ph.regionId); repaint(); return; }
+            if (ph.rcLeftHandle.w() > 0.0f && ph.rcLeftHandle.contains(x, y)) {
+                PaintRegion rg;
+                if (engine->getRegionById(ph.regionId, rg)) {
+                    engine->pushUndoSnapshot();
+                    dragMode = DragMode::ResizeLeft; dragRegionId = ph.regionId;
+                    origStartSec = rg.startSec; origEndSec = rg.endSec;
+                    return;
+                }
+            }
+            if (ph.rcRightHandle.w() > 0.0f && ph.rcRightHandle.contains(x, y)) {
+                PaintRegion rg;
+                if (engine->getRegionById(ph.regionId, rg)) {
+                    engine->pushUndoSnapshot();
+                    dragMode = DragMode::ResizeRight; dragRegionId = ph.regionId;
+                    origStartSec = rg.startSec; origEndSec = rg.endSec;
+                    return;
+                }
+            }
+            if (ph.rcPill.contains(x, y)) {
+                engine->setSelectedRegionId(ph.regionId);
+                PaintRegion rg;
+                if (engine->getRegionById(ph.regionId, rg)) activeEffect = rg.effectId;
+                repaint(); return;
+            }
+        }
+        if (y <= rcStage.top + 24.0f) {
+            dragMode = DragMode::ScrubPlayhead;
+            engine->setPlayheadSec(xToSec(x));
+            repaint(); return;
+        }
+        double cSec = xToSec(x);
+        if (activeEffect < 0) {
+            auto regs = engine->getRegionsSnapshot();
+            for (size_t i = regs.size(); i-- > 0;) {
+                if (cSec >= regs[i].startSec && cSec <= regs[i].endSec) {
+                    engine->setSelectedRegionId(regs[i].id);
+                    activeEffect = regs[i].effectId;
+                    repaint(); return;
+                }
+            }
+            engine->setSelectedRegionId(-1); repaint(); return;
+        }
+        if (engine->getCapturedFrames() > 0 && activeEffect >= 0) {
+            usedOnce = true;
+            dragMode = DragMode::PaintNew;
+            dragAnchorSec = (!e.mods.isAltDown() && engine->getSnapMode() > 0) ? engine->quantizeSec(cSec) : cSec;
+            dragCurSec = dragAnchorSec;
+            lastDragX = x;
+        }
+        repaint(); return;
+    }
+
+    int selRegId = engine->getSelectedRegionId();
+    int eff = effectiveInspectorEffect();
+    if (eff >= 0 && rcInspector.contains(x, y)) {
+        if (rcMoreBtn.contains(x, y)) {
+            EffectParams ep = engine->getActiveParams(selRegId, eff);
+            openPopup = (openPopup == PopupKind::MorePresets) ? PopupKind::None : PopupKind::MorePresets;
+            buildPopupItems(openPopup, eff, ep);
+            repaint(); return;
+        }
+        if (rcHearBtn.contains(x, y) && selRegId >= 0) { engine->auditionRegion(selRegId); repaint(); return; }
+        if (rcDupBtn.contains(x, y) && selRegId >= 0)  { engine->duplicateRegion(selRegId); repaint(); return; }
+        if (rcDelBtn.contains(x, y) && selRegId >= 0)  { engine->removeRegionById(selRegId); repaint(); return; }
+
+        for (const auto& s : inspSlots) {
+            if (s.rc.contains(x, y)) {
+                EffectParams ep = engine->getActiveParams(selRegId, eff);
+                if (s.isDropdown) {
+                    PopupKind pk = (s.slotId == 0) ? PopupKind::DropA : PopupKind::DropB;
+                    openPopup = (openPopup == pk) ? PopupKind::None : pk;
+                    buildPopupItems(openPopup, eff, ep);
+                    repaint(); return;
+                } else {
+                    dragMode = DragMode::Knob;
+                    activeKnobSlot = s.slotId;
+                    knobStartY = y;
+                    knobStartVal = getKnobValue(ep, s.slotId);
+                    if (selRegId >= 0) engine->pushUndoSnapshot();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
+    if (!engine) return;
+    auto pt = toLogical(e);
+    mouseX = pt.x; mouseY = pt.y;
+
+    if (pressedBtn == 5 && !dragOutTriggered && std::hypot(mouseX - downMouseX, mouseY - downMouseY) > 4.0f) {
+        dragOutTriggered = true;
+        triggerDragOut();
+        pressedBtn = 0;
+        return;
+    }
+
+    if (dragMode == DragMode::BpmDrag) {
+        engine->setHostSyncBpm(false);
+        engine->setBpm(bpmStartVal + (knobStartY - mouseY) * 0.45);
+    } else if (dragMode == DragMode::Knob && activeKnobSlot >= 0) {
+        float nv = std::clamp(knobStartVal + (knobStartY - mouseY) / 105.0f, 0.0f, 1.0f);
+        int selRegId = engine->getSelectedRegionId();
+        int eff = effectiveInspectorEffect();
+        if (eff >= 0) {
+            auto p = engine->getActiveParams(selRegId, eff);
+            setKnobValue(p, activeKnobSlot, nv);
+            engine->updateRegionParams(selRegId, eff, p);
+        }
+    } else if (dragMode == DragMode::PaintNew && activeEffect >= 0) {
+        double rawS = xToSec(mouseX);
+        dragCurSec = (!e.mods.isAltDown() && engine->getSnapMode() > 0) ? engine->quantizeSec(rawS) : rawS;
+        float dragDist = (lastDragX < 0) ? 0.0f : std::abs(mouseX - lastDragX);
+        lastDragX = mouseX;
+        float midY = rcStage.top + rcStage.h() * 0.47f;
+        float maxAmp = (rcStage.h() - 90.0f) * 0.46f;
+        if (dragDist > 0.5f && (std::rand() % 10) < 6) spawnDust(mouseX, midY, kEffectMeta[activeEffect].colorRGB, maxAmp * 1.1f);
+        if (dragDist > 5.0f) spawnSplash(mouseX, midY, kEffectMeta[activeEffect].colorRGB, maxAmp * 0.9f, 2);
+    } else if (dragMode == DragMode::ResizeLeft && dragRegionId >= 0) {
+        double rawS = xToSec(mouseX);
+        if (!e.mods.isAltDown() && engine->getSnapMode() > 0) rawS = engine->quantizeSec(rawS);
+        engine->resizeRegion(dragRegionId, std::min(rawS, origEndSec - 0.05), origEndSec, false);
+    } else if (dragMode == DragMode::ResizeRight && dragRegionId >= 0) {
+        double rawS = xToSec(mouseX);
+        if (!e.mods.isAltDown() && engine->getSnapMode() > 0) rawS = engine->quantizeSec(rawS);
+        engine->resizeRegion(dragRegionId, origStartSec, std::max(rawS, origStartSec + 0.05), false);
+    } else if (dragMode == DragMode::FadeIn && dragRegionId >= 0) {
+        engine->resizeRegionFades(dragRegionId, std::max(2.0f, static_cast<float>((xToSec(mouseX) - origStartSec) * 1000.0)), origFadeOutMs, false);
+    } else if (dragMode == DragMode::FadeOut && dragRegionId >= 0) {
+        engine->resizeRegionFades(dragRegionId, origFadeInMs, std::max(2.0f, static_cast<float>((origEndSec - xToSec(mouseX)) * 1000.0)), false);
+    } else if (dragMode == DragMode::ScrubPlayhead) {
+        engine->setPlayheadSec(xToSec(mouseX));
+    }
+    repaint();
+}
+
+void VoxPaintEditor::mouseUp(const juce::MouseEvent& e) {
+    if (!engine) return;
+    auto pt = toLogical(e);
+    float upX = pt.x;
+
+    if (pressedBtn == 5 && !dragOutTriggered && rcDragOut.contains(upX, pt.y) && !engine->getRegionsSnapshot().empty()) {
+        triggerDragOut();
+    }
+
+    DragMode finishedMode = dragMode;
+    dragMode = DragMode::None;
+    dragRegionId = -1;
+    activeKnobSlot = -1;
+    pressedBtn = 0;
+    lastDragX = -1.0f;
+
+    if (finishedMode == DragMode::PaintNew && activeEffect >= 0) {
+        float dragPx = std::abs(upX - downMouseX);
+        double s0 = 0.0, s1 = 0.0;
+        if (dragPx <= 6.0f) {
+            double clickSec = dragAnchorSec;
+            auto regs = engine->getRegionsSnapshot();
+            bool selectedExisting = false;
+            for (size_t i = regs.size(); i-- > 0;) {
+                if (clickSec >= regs[i].startSec && clickSec <= regs[i].endSec && regs[i].effectId == activeEffect) {
+                    engine->setSelectedRegionId(regs[i].id);
+                    selectedExisting = true;
+                    break;
+                }
+            }
+            if (!selectedExisting && engine->detectWordBounds(clickSec, s0, s1)) {
+                engine->addRegion(activeEffect, s0, s1);
+                float midY = rcStage.top + rcStage.h() * 0.47f;
+                float maxAmp = (rcStage.h() - 90.0f) * 0.46f;
+                spawnSplash(secToX(0.5 * (s0 + s1)), midY, kEffectMeta[activeEffect].colorRGB, maxAmp * 1.1f, 7);
+                hitFlash = 1.0f;
+                hitFlashX = secToX(clickSec);
+                hitFlashCol = kEffectMeta[activeEffect].colorRGB;
+            }
+        } else {
+            double aS = dragAnchorSec, cS = dragCurSec;
+            if (!e.mods.isAltDown() && engine->getSnapMode() > 0) {
+                aS = engine->quantizeSec(aS);
+                cS = engine->quantizeSec(cS);
+            }
+            s0 = std::min(aS, cS);
+            s1 = std::max(aS, cS);
+            if (s1 - s0 > 0.03) {
+                engine->addRegion(activeEffect, s0, s1);
+                float midY = rcStage.top + rcStage.h() * 0.47f;
+                float maxAmp = (rcStage.h() - 90.0f) * 0.46f;
+                spawnSplash(upX, midY, kEffectMeta[activeEffect].colorRGB, maxAmp * 1.1f, 7);
+            }
+        }
+    } else if (finishedMode == DragMode::ResizeLeft || finishedMode == DragMode::ResizeRight ||
+               finishedMode == DragMode::FadeIn || finishedMode == DragMode::FadeOut) {
+        engine->renderAllLanes();
+    }
+    repaint();
+}
+
+void VoxPaintEditor::mouseDoubleClick(const juce::MouseEvent& e) {
+    if (!engine) return;
+    auto pt = toLogical(e);
+    if (rcStage.contains(pt.x, pt.y) && engine->getCapturedFrames() > 0) {
+        for (size_t i = pillHits.size(); i-- > 0;) {
+            if (pillHits[i].rcPill.contains(pt.x, pt.y)) {
+                engine->setSelectedRegionId(pillHits[i].regionId);
+                engine->auditionRegion(pillHits[i].regionId, true);
+                repaint(); return;
+            }
+        }
+        viewStartSec = 0.0;
+        viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+        repaint();
+    }
+}
+
+void VoxPaintEditor::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
+    if (!engine) return;
+    auto pt = toLogical(e);
+    float delta = wheel.deltaY * 120.0f;
+    if (rcCarousel.contains(pt.x, pt.y)) {
+        tabTarget = std::clamp(tabTarget - delta * 0.65f, 0.0f, maxTabScroll);
+        repaint(); return;
+    }
+    if (rcStage.contains(pt.x, pt.y) && engine->getCapturedFrames() > 0) {
+        double capDur = std::max(1.0, engine->getCaptureSeconds());
+        double factor = (delta > 0.0f) ? 0.80 : 1.25;
+        double cursorSec = xToSec(pt.x);
+        double rel = (cursorSec - viewStartSec) / viewDurSec;
+        viewDurSec = std::clamp(viewDurSec * factor, 0.6, capDur);
+        viewStartSec = std::clamp(cursorSec - rel * viewDurSec, 0.0, std::max(0.0, capDur - viewDurSec));
+        repaint();
+    }
+}
+
+bool VoxPaintEditor::isInterestedInFileDrag(const juce::StringArray& files) {
+    for (const auto& f : files) {
+        if (f.endsWithIgnoreCase(".wav") || f.endsWithIgnoreCase(".aif") || f.endsWithIgnoreCase(".aiff") ||
+            f.endsWithIgnoreCase(".flac") || f.endsWithIgnoreCase(".ogg") || f.endsWithIgnoreCase(".mp3")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void VoxPaintEditor::filesDropped(const juce::StringArray& files, int, int) {
+    if (!engine || files.isEmpty()) return;
+    juce::File f(files[0]);
+    if (!f.existsAsFile()) return;
+    bool loaded = false;
+    if (f.hasFileExtension(".wav")) {
+        loaded = engine->loadWavFile(f.getFullPathName().toStdString());
+    }
+    if (!loaded) {
+        if (auto reader = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(f))) {
+            size_t total = static_cast<size_t>(std::min<int64_t>(reader->lengthInSamples,
+                                                                 static_cast<int64_t>(kMaxCaptureSeconds * reader->sampleRate)));
+            if (total > 0) {
+                juce::AudioBuffer<float> buf(std::max<int>(1, static_cast<int>(reader->numChannels)), static_cast<int>(total));
+                if (reader->read(&buf, 0, static_cast<int>(total), 0, true, true)) {
+                    const float* l = buf.getReadPointer(0);
+                    const float* r = (buf.getNumChannels() >= 2) ? buf.getReadPointer(1) : l;
+                    loaded = engine->loadStereoBuffer(l, r, total, reader->sampleRate);
+                }
+            }
+        }
+    }
+    if (loaded) {
+        viewStartSec = 0.0;
+        viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+        particles.clear();
+        usedOnce = false;
+        repaint();
+    }
+}
+
+} // namespace voxpaint

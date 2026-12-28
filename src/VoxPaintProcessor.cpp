@@ -1,0 +1,184 @@
+// src/VoxPaintProcessor.cpp
+#include "VoxPaintProcessor.h"
+#include "VoxPaintEditor.h"
+#include <algorithm>
+#include <cstring>
+
+namespace voxpaint {
+
+VoxPaintProcessor::VoxPaintProcessor()
+    : juce::AudioProcessor(BusesProperties()
+          .withInput("Input",  juce::AudioChannelSet::stereo(), true)
+          .withOutput("Output", juce::AudioChannelSet::stereo(), true)) {
+    paramBypass = new juce::AudioParameterBool(
+        juce::ParameterID{ "bypass", 1 }, "Bypass", false);
+    paramWet = new juce::AudioParameterFloat(
+        juce::ParameterID{ "wetMix", 1 }, "Wet Mix",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%"));
+    paramDry = new juce::AudioParameterFloat(
+        juce::ParameterID{ "dryGain", 1 }, "Dry Gain",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%"));
+    paramTrim = new juce::AudioParameterFloat(
+        juce::ParameterID{ "outTrim", 1 }, "Output Trim",
+        juce::NormalisableRange<float>(-12.0f, 6.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("dB"));
+
+    addParameter(paramBypass);
+    addParameter(paramWet);
+    addParameter(paramDry);
+    addParameter(paramTrim);
+
+    paramBypass->addListener(this);
+    paramWet->addListener(this);
+    paramDry->addListener(this);
+    paramTrim->addListener(this);
+
+    engine.prepare(44100.0);
+}
+
+VoxPaintProcessor::~VoxPaintProcessor() {
+    paramBypass->removeListener(this);
+    paramWet->removeListener(this);
+    paramDry->removeListener(this);
+    paramTrim->removeListener(this);
+}
+
+bool VoxPaintProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
+    const auto& mainIn  = layouts.getMainInputChannelSet();
+    const auto& mainOut = layouts.getMainOutputChannelSet();
+    if (mainOut != juce::AudioChannelSet::stereo() && mainOut != juce::AudioChannelSet::mono())
+        return false;
+    if (mainIn != juce::AudioChannelSet::stereo() && mainIn != juce::AudioChannelSet::mono())
+        return false;
+    if (mainIn == juce::AudioChannelSet::stereo() && mainOut == juce::AudioChannelSet::mono())
+        return false;
+    return true;
+}
+
+void VoxPaintProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
+    engine.prepare(sampleRate);
+    size_t sz = static_cast<size_t>(std::max(4096, samplesPerBlock));
+    scratchInL.assign(sz, 0.0f);
+    scratchInR.assign(sz, 0.0f);
+    scratchOutL.assign(sz, 0.0f);
+    scratchOutR.assign(sz, 0.0f);
+}
+
+void VoxPaintProcessor::releaseResources() {}
+
+void VoxPaintProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+    if (n <= 0 || buffer.getNumChannels() <= 0) return;
+
+    if (auto* ph = getPlayHead()) {
+        if (auto pos = ph->getPosition()) {
+            const auto optBpm = pos->getBpm();
+            const auto optPpq = pos->getPpqPosition();
+            engine.updateHostContext(
+                optBpm.orFallback(140.0), optBpm.hasValue(),
+                optPpq.orFallback(0.0),   optPpq.hasValue(),
+                pos->getIsPlaying());
+        }
+    }
+
+    if (static_cast<size_t>(n) > scratchInL.size()) {
+        size_t sz = static_cast<size_t>(n);
+        scratchInL.resize(sz);
+        scratchInR.resize(sz);
+        scratchOutL.resize(sz);
+        scratchOutR.resize(sz);
+    }
+
+    const int numIn = getTotalNumInputChannels();
+    const int numOut = getTotalNumOutputChannels();
+    const float* in0 = buffer.getReadPointer(0);
+    const float* in1 = (numIn >= 2) ? buffer.getReadPointer(1) : in0;
+
+    std::memcpy(scratchInL.data(), in0, static_cast<size_t>(n) * sizeof(float));
+    std::memcpy(scratchInR.data(), in1, static_cast<size_t>(n) * sizeof(float));
+
+    engine.processAudio(scratchInL.data(), scratchInR.data(), scratchOutL.data(), scratchOutR.data(), n);
+
+    if (numOut >= 2) {
+        std::memcpy(buffer.getWritePointer(0), scratchOutL.data(), static_cast<size_t>(n) * sizeof(float));
+        std::memcpy(buffer.getWritePointer(1), scratchOutR.data(), static_cast<size_t>(n) * sizeof(float));
+        for (int ch = 2; ch < buffer.getNumChannels(); ++ch)
+            buffer.clear(ch, 0, n);
+    } else if (numOut == 1) {
+        float* dst = buffer.getWritePointer(0);
+        for (int i = 0; i < n; ++i)
+            dst[i] = 0.5f * (scratchOutL[i] + scratchOutR[i]);
+    }
+}
+
+void VoxPaintProcessor::parameterValueChanged(int parameterIndex, float) {
+    if (syncingFromState.load()) return;
+    switch (parameterIndex) {
+        case 0: engine.setBypass(paramBypass->get()); break;
+        case 1: engine.setMasterWetMix(paramWet->get() / 100.0f); break;
+        case 2: engine.setMasterDryGain(paramDry->get() / 100.0f); break;
+        case 3: engine.setMasterOutTrimNorm((paramTrim->get() + 12.0f) / 18.0f); break;
+        default: break;
+    }
+}
+
+void VoxPaintProcessor::setBypassFromUi(bool bypassed) {
+    engine.setBypass(bypassed);
+    if (paramBypass && paramBypass->get() != bypassed) {
+        paramBypass->beginChangeGesture();
+        paramBypass->setValueNotifyingHost(bypassed ? 1.0f : 0.0f);
+        paramBypass->endChangeGesture();
+    }
+}
+
+void VoxPaintProcessor::syncParamsFromEngine() {
+    syncingFromState.store(true);
+    if (paramBypass) *paramBypass = engine.isBypassed();
+    if (paramWet)    *paramWet    = engine.getMasterWetMix() * 100.0f;
+    if (paramDry)    *paramDry    = engine.getMasterDryGain() * 100.0f;
+    if (paramTrim)   *paramTrim   = engine.getMasterOutTrimDb();
+    syncingFromState.store(false);
+}
+
+void VoxPaintProcessor::getStateInformation(juce::MemoryBlock& destData) {
+    std::vector<uint8_t> buf;
+    engine.serializeState(buf);
+    destData.replaceAll(buf.data(), buf.size());
+}
+
+void VoxPaintProcessor::setStateInformation(const void* data, int sizeInBytes) {
+    if (data && sizeInBytes > 0) {
+        engine.deserializeState(static_cast<const uint8_t*>(data), static_cast<size_t>(sizeInBytes));
+        syncParamsFromEngine();
+    }
+}
+
+const juce::String VoxPaintProcessor::getProgramName(int index) {
+    static const char* kNames[12] = {
+        "Auto / Randomize", "Studio Intro + End Throw", "Radio Start -> Wide Drop",
+        "Stereo Pan & Throw Hook", "Angel Prism Choir Stack", "Trap Stutter & End Brake",
+        "Whisper Phone & Icy End", "Cyber Warp & Chop Flow", "Dream Pop Backverb Swells",
+        "Club Chop & Octaves", "Lo-Fi Nostalgia & Brake", "Rich Choir & Motion"
+    };
+    return kNames[std::clamp(index, 0, 11)];
+}
+
+void VoxPaintProcessor::setCurrentProgram(int index) {
+    currentProgram = std::clamp(index, 0, 11);
+    if (engine.getCapturedFrames() > 0) {
+        engine.applySongPreset(currentProgram);
+    }
+}
+
+juce::AudioProcessorEditor* VoxPaintProcessor::createEditor() {
+    return new VoxPaintEditor(*this);
+}
+
+} // namespace voxpaint
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
+    return new voxpaint::VoxPaintProcessor();
+}
