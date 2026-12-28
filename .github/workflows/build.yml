@@ -36,13 +36,7 @@ jobs:
           lipo -info dist-mac/VoxPaint.component/Contents/MacOS/VoxPaint
           lipo -info dist-mac/VoxPaint.app/Contents/MacOS/VoxPaint
           hdiutil create -volname "VoxPaint by Team Audio Wave" -srcfolder dist-mac -ov -format UDZO VoxPaint-macOS-Universal.dmg
-      - name: Run Native Tests & Host-Load VST3 + AU on macOS
-        run: |
-          set -euo pipefail
-          TEST_BIN=$(find build-mac -name VoxPaintTest -type f -perm +111 | head -n 1)
-          echo "Running: $TEST_BIN"
-          "$TEST_BIN" --verify-bundles dist-mac/VoxPaint.vst3 dist-mac/VoxPaint.component
-      - name: Run Official Apple AudioUnit Validation (auval) & DMG Verify
+      - name: Install Plugins, Run Apple auval & Host-Load VST3 + AU
         run: |
           set -euo pipefail
           mkdir -p ~/Library/Audio/Plug-Ins/Components ~/Library/Audio/Plug-Ins/VST3
@@ -50,11 +44,18 @@ jobs:
           cp -R dist-mac/VoxPaint.component ~/Library/Audio/Plug-Ins/Components/
           cp -R dist-mac/VoxPaint.vst3 ~/Library/Audio/Plug-Ins/VST3/
           killall -9 AudioComponentRegistrar || true
-          for i in 1 2 3 4 5; do
+          for i in 1 2 3 4 5 6; do
+            auval -a >/dev/null 2>&1 || true
             if auval -s aufx | grep -qi "Vxpt"; then break; fi
             sleep 2
           done
           auval -v aufx Vxpt Awav | tee auval_report.txt
+          TEST_BIN=$(find build-mac -name VoxPaintTest -type f -perm +111 | head -n 1)
+          echo "Running: $TEST_BIN"
+          "$TEST_BIN" --verify-bundles ~/Library/Audio/Plug-Ins/VST3/VoxPaint.vst3 ~/Library/Audio/Plug-Ins/Components/VoxPaint.component
+      - name: Verify DMG Contents & Launch Standalone App
+        run: |
+          set -euo pipefail
           MNT=$(hdiutil attach VoxPaint-macOS-Universal.dmg -nobrowse -readonly | awk '/\/Volumes\//{sub(/^.*\t/, ""); print; exit}')
           echo "Mounted DMG at: $MNT"
           codesign --verify --deep --strict "$MNT/VoxPaint.vst3" "$MNT/VoxPaint.component" "$MNT/VoxPaint.app"
@@ -72,6 +73,7 @@ jobs:
             dist-mac
             VoxPaint-macOS-Universal.dmg
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: VoxPaint-macOS-ValidationReport
           path: |
