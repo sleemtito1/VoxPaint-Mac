@@ -137,3 +137,46 @@ if(MINGW)
     target_link_libraries(VoxPaintTest PRIVATE ${VP_MINGW_WINLIBS})
     target_link_options(VoxPaintTest PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
+
+# Cross-Platform Studio Installer GUI (macOS Install VoxPaint.app + Windows test build)
+juce_add_binary_data(VoxPaintInstallerAssets SOURCES
+    installer_mac/assets/audiowave_orb.png
+    installer_mac/assets/bg_0.jpg
+    installer_mac/assets/bg_1.jpg
+    installer_mac/assets/bg_2.jpg
+)
+
+juce_add_gui_app(VoxPaintMacInstaller
+    PRODUCT_NAME "Install VoxPaint"
+    COMPANY_NAME "Team Audio Wave"
+    COMPANY_WEBSITE "https://t.me/AudioWavePro"
+    BUNDLE_ID "com.TeamAudioWave.VoxPaintInstaller"
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/installer_mac/assets/audiowave_orb.png"
+    ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/installer_mac/assets/audiowave_orb.png"
+)
+
+target_sources(VoxPaintMacInstaller PRIVATE
+    installer_mac/MacInstallerMain.cpp
+)
+
+target_compile_definitions(VoxPaintMacInstaller PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_STANDALONE_APPLICATION=1
+    DONT_SET_USING_JUCE_NAMESPACE=1
+)
+
+target_link_libraries(VoxPaintMacInstaller
+    PRIVATE
+        VoxPaintInstallerAssets
+        juce::juce_gui_basics
+        juce::juce_core
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
+
+if(MINGW)
+    target_link_libraries(VoxPaintMacInstaller PRIVATE ${VP_MINGW_WINLIBS})
+    target_link_options(VoxPaintMacInstaller PRIVATE -static -static-libgcc -static-libstdc++)
+endif()

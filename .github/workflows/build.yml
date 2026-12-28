@@ -18,31 +18,46 @@ jobs:
       - name: Configure & Build Universal (arm64 + x86_64)
         run: |
           cmake -B build-mac -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0"
-          cmake --build build-mac --config Release --target VoxPaint_VST3 VoxPaint_AU VoxPaint_Standalone VoxPaintTest -j
-      - name: Package & Sign macOS Universal Artefacts
+          cmake --build build-mac --config Release --target VoxPaint_VST3 VoxPaint_AU VoxPaint_Standalone VoxPaintTest VoxPaintMacInstaller -j
+      - name: Package Bundles, Build Mac Studio Installer & DMG
         run: |
           set -euo pipefail
-          mkdir -p dist-mac
-          cp -R build-mac/VoxPaint_artefacts/Release/VST3/VoxPaint.vst3 dist-mac/
-          cp -R build-mac/VoxPaint_artefacts/Release/AU/VoxPaint.component dist-mac/
-          cp -R build-mac/VoxPaint_artefacts/Release/Standalone/VoxPaint.app dist-mac/
-          codesign --force --deep --sign - dist-mac/VoxPaint.vst3
-          codesign --force --deep --sign - dist-mac/VoxPaint.component
-          codesign --force --deep --sign - dist-mac/VoxPaint.app
-          codesign --verify --deep --strict dist-mac/VoxPaint.vst3
-          codesign --verify --deep --strict dist-mac/VoxPaint.component
-          codesign --verify --deep --strict dist-mac/VoxPaint.app
-          lipo -info dist-mac/VoxPaint.vst3/Contents/MacOS/VoxPaint
-          lipo -info dist-mac/VoxPaint.component/Contents/MacOS/VoxPaint
-          lipo -info dist-mac/VoxPaint.app/Contents/MacOS/VoxPaint
-          hdiutil create -volname "VoxPaint by Team Audio Wave" -srcfolder dist-mac -ov -format UDZO VoxPaint-macOS-Universal.dmg
-      - name: Install Plugins, Run Apple auval & Host-Load VST3 + AU
+          mkdir -p dist-mac/payload dist-dmg
+          cp -R build-mac/VoxPaint_artefacts/Release/VST3/VoxPaint.vst3 dist-mac/payload/
+          cp -R build-mac/VoxPaint_artefacts/Release/AU/VoxPaint.component dist-mac/payload/
+          cp -R build-mac/VoxPaint_artefacts/Release/Standalone/VoxPaint.app dist-mac/payload/
+          codesign --force --deep --sign - dist-mac/payload/VoxPaint.vst3
+          codesign --force --deep --sign - dist-mac/payload/VoxPaint.component
+          codesign --force --deep --sign - dist-mac/payload/VoxPaint.app
+          codesign --verify --deep --strict dist-mac/payload/VoxPaint.vst3
+          codesign --verify --deep --strict dist-mac/payload/VoxPaint.component
+          codesign --verify --deep --strict dist-mac/payload/VoxPaint.app
+          ditto -c -k --sequesterRsrc dist-mac/payload VoxPaintPayload.zip
+
+          INST_APP=$(find build-mac -name "Install VoxPaint.app" -type d | head -n 1)
+          echo "Found macOS Installer App: $INST_APP"
+          cp -R "$INST_APP" "dist-dmg/Install VoxPaint.app"
+          mkdir -p "dist-dmg/Install VoxPaint.app/Contents/Resources"
+          cp VoxPaintPayload.zip "dist-dmg/Install VoxPaint.app/Contents/Resources/VoxPaintPayload.zip"
+          codesign --force --deep --sign - "dist-dmg/Install VoxPaint.app"
+          codesign --verify --deep --strict "dist-dmg/Install VoxPaint.app"
+          lipo -info "dist-dmg/Install VoxPaint.app/Contents/MacOS/Install VoxPaint"
+          hdiutil create -volname "VoxPaint by Team Audio Wave" -srcfolder dist-dmg -ov -format UDZO VoxPaint-macOS-Universal.dmg
+      - name: Verify Mac Studio Installer Extraction, Apple auval & Hosted VST3/AU
         run: |
           set -euo pipefail
+          STAGE_DIR="$PWD/mac_installer_verify"
+          mkdir -p "$STAGE_DIR"
+          "dist-dmg/Install VoxPaint.app/Contents/MacOS/Install VoxPaint" --test-verify "$STAGE_DIR"
+          lipo -info "$STAGE_DIR/VST3/VoxPaint.vst3/Contents/MacOS/VoxPaint"
+          lipo -info "$STAGE_DIR/Components/VoxPaint.component/Contents/MacOS/VoxPaint"
+          lipo -info "$STAGE_DIR/Applications/VoxPaint.app/Contents/MacOS/VoxPaint"
+          codesign --verify --deep --strict "$STAGE_DIR/VST3/VoxPaint.vst3" "$STAGE_DIR/Components/VoxPaint.component" "$STAGE_DIR/Applications/VoxPaint.app"
+
           mkdir -p ~/Library/Audio/Plug-Ins/Components ~/Library/Audio/Plug-Ins/VST3
           rm -rf ~/Library/Audio/Plug-Ins/Components/VoxPaint.component ~/Library/Audio/Plug-Ins/VST3/VoxPaint.vst3
-          cp -R dist-mac/VoxPaint.component ~/Library/Audio/Plug-Ins/Components/
-          cp -R dist-mac/VoxPaint.vst3 ~/Library/Audio/Plug-Ins/VST3/
+          ditto "$STAGE_DIR/Components/VoxPaint.component" ~/Library/Audio/Plug-Ins/Components/VoxPaint.component
+          ditto "$STAGE_DIR/VST3/VoxPaint.vst3" ~/Library/Audio/Plug-Ins/VST3/VoxPaint.vst3
           killall -9 AudioComponentRegistrar || true
           for i in 1 2 3 4 5 6; do
             auval -a >/dev/null 2>&1 || true
@@ -50,17 +65,17 @@ jobs:
             sleep 2
           done
           auval -v aufx Vxpt Awav | tee auval_report.txt
+
           TEST_BIN=$(find build-mac -name VoxPaintTest -type f -perm +111 | head -n 1)
-          echo "Running: $TEST_BIN"
           "$TEST_BIN" --verify-bundles ~/Library/Audio/Plug-Ins/VST3/VoxPaint.vst3 ~/Library/Audio/Plug-Ins/Components/VoxPaint.component
-      - name: Verify DMG Contents & Launch Standalone App
+      - name: Verify DMG Signature & Launch Standalone App
         run: |
           set -euo pipefail
           MNT=$(hdiutil attach VoxPaint-macOS-Universal.dmg -nobrowse -readonly | awk '/\/Volumes\//{sub(/^.*\t/, ""); print; exit}')
           echo "Mounted DMG at: $MNT"
-          codesign --verify --deep --strict "$MNT/VoxPaint.vst3" "$MNT/VoxPaint.component" "$MNT/VoxPaint.app"
+          codesign --verify --deep --strict "$MNT/Install VoxPaint.app"
           hdiutil detach "$MNT"
-          dist-mac/VoxPaint.app/Contents/MacOS/VoxPaint >/tmp/vp_app.log 2>&1 &
+          "$PWD/mac_installer_verify/Applications/VoxPaint.app/Contents/MacOS/VoxPaint" >/tmp/vp_app.log 2>&1 &
           APP_PID=$!
           sleep 2
           kill -0 "$APP_PID"
@@ -70,7 +85,7 @@ jobs:
         with:
           name: VoxPaint-macOS-Universal
           path: |
-            dist-mac
+            dist-dmg
             VoxPaint-macOS-Universal.dmg
       - uses: actions/upload-artifact@v4
         if: always()
@@ -80,3 +95,6 @@ jobs:
             auval_report.txt
             juce_preview_presets.png
             juce_preview_long.png
+            mac_installer_verify/mac_installer_gate.png
+            mac_installer_verify/mac_installer_ready.png
+            mac_installer_verify/mac_installer_complete.png

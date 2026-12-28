@@ -1,6 +1,7 @@
 build/
 JUCE/
 dist/
-*.png
-*.bmp
-*.log
+/*.png
+/*.bmp
+/*.log
+!installer_mac/assets/*.png
