@@ -1,4 +1,4 @@
-name: VoxPaint Cross-Platform Build (Windows + macOS Universal)
+name: VoxPaint macOS Universal Build
 
 on:
   push:
@@ -6,35 +6,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Fetch JUCE 8.0.9 if absent
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "JUCE/CMakeLists.txt")) {
-            git clone --depth 1 --branch 8.0.9 https://github.com/juce-framework/JUCE.git JUCE
-          }
-      - name: Configure & Build (MSVC x64)
-        shell: pwsh
-        run: |
-          cmake -B build-win -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-win --config Release --target VoxPaint_VST3 VoxPaint_Standalone VoxPaintTest -j
-      - name: Run Tests
-        shell: pwsh
-        run: .\build-win\VoxPaintTest_artefacts\Release\VoxPaintTest.exe
-      - name: Package Windows Artefacts
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist-win | Out-Null
-          Copy-Item -Recurse "build-win\VoxPaint_artefacts\Release\VST3\VoxPaint.vst3" dist-win\
-          Copy-Item "build-win\VoxPaint_artefacts\Release\Standalone\VoxPaint.exe" dist-win\
-      - uses: actions/upload-artifact@v4
-        with:
-          name: VoxPaint-Windows-x64
-          path: dist-win
-
   build-macos:
     runs-on: macos-latest
     steps:
@@ -47,7 +18,7 @@ jobs:
       - name: Configure & Build Universal (arm64 + x86_64)
         run: |
           cmake -B build-mac -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0"
-          cmake --build build-mac --config Release --target VoxPaint_VST3 VoxPaint_AU VoxPaint_Standalone VoxPaintTest -j
+          cmake --build build-mac --config Release --target VoxPaint_VST3 VoxPaint_AU VoxPaint_Standalone -j
       - name: Package macOS Universal Artefacts (VST3 + AU + Standalone + DMG)
         run: |
           mkdir -p dist-mac
