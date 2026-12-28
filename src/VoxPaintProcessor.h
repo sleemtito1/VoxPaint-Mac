@@ -47,6 +47,7 @@ public:
     void setOutTrimNormFromUi(float norm01);
     void setPumpDepthFromUi(float norm01);
     void setMacroToneFromUi(float toneNeg1To1);
+    void setWetWidthNormFromUi(float norm01);
     void toggleCompareSlotFromUi();
 
     DspEngine& getEngine() { return engine; }
@@ -60,6 +61,7 @@ private:
     juce::AudioParameterFloat* paramTrim      = nullptr;
     juce::AudioParameterFloat* paramPumpDepth = nullptr;
     juce::AudioParameterFloat* paramMacroTone = nullptr;
+    juce::AudioParameterFloat* paramWetWidth  = nullptr;
 
     std::vector<float> scratchInL, scratchInR, scratchOutL, scratchOutR;
     std::atomic<bool> syncingFromState{false};

@@ -69,7 +69,9 @@ VoxPaintEditor::VoxPaintEditor(VoxPaintProcessor& proc)
     logoPathWhite = buildLogoJucePath(kLogoWhiteFigs, kLogoWhiteFigCount, kLogoWhiteCmds);
 
     setWantsKeyboardFocus(true);
-    setSize(kUiWidth, kUiHeight);
+    int initW = engine ? engine->getSavedUiWidth() : kUiWidth;
+    int initH = engine ? engine->getSavedUiHeight() : kUiHeight;
+    setSize(initW, initH);
     setResizable(true, true);
     setResizeLimits(760, 523, 1800, 1240);
     if (auto* c = getConstrainer()) {
@@ -89,6 +91,9 @@ VoxPaintEditor::~VoxPaintEditor() {
 void VoxPaintEditor::resized() {
     updateLayout();
     syncWin32CursorSubclass();
+    if (editorInteractiveReady && engine && getWidth() >= 760 && getHeight() >= 523) {
+        engine->setSavedUiSize(getWidth(), getHeight(), true);
+    }
 }
 
 void VoxPaintEditor::parentHierarchyChanged() {
@@ -124,6 +129,7 @@ void VoxPaintEditor::clearWin32CursorSubclass() {
 }
 
 void VoxPaintEditor::timerCallback() {
+    editorInteractiveReady = true;
     auto now = std::chrono::steady_clock::now();
     float dtSec = std::clamp(std::chrono::duration<float>(now - lastTick).count(), 0.001f, 0.05f);
     lastTick = now;
@@ -193,12 +199,13 @@ void VoxPaintEditor::updateLayout() {
     rcSnapBtn   = { ux - 58.0f, 14.0f, ux, 38.0f };
 
     float tx = w - 24.0f;
-    rcDragOut = { tx - 160.0f, 48.0f, tx - 4.0f, 84.0f };
-    rcPlay    = { rcDragOut.left - 118.0f, 48.0f, rcDragOut.left - 4.0f, 84.0f };
-    rcCapture = { rcPlay.left - 122.0f, 48.0f, rcPlay.left - 4.0f, 84.0f };
-    rcWetPill = { 252.0f, 54.0f, 318.0f, 80.0f };
-    rcOutPill = { 322.0f, 54.0f, 390.0f, 80.0f };
-    rcTonePill = { 394.0f, 54.0f, 460.0f, 80.0f };
+    rcDragOut   = { tx - 148.0f, 48.0f, tx - 4.0f, 84.0f };
+    rcPlay      = { rcDragOut.left - 110.0f, 48.0f, rcDragOut.left - 4.0f, 84.0f };
+    rcCapture   = { rcPlay.left - 116.0f, 48.0f, rcPlay.left - 4.0f, 84.0f };
+    rcWetPill   = { 250.0f, 54.0f, 306.0f, 80.0f };
+    rcOutPill   = { 309.0f, 54.0f, 372.0f, 80.0f };
+    rcTonePill  = { 375.0f, 54.0f, 430.0f, 80.0f };
+    rcWidthPill = { 433.0f, 54.0f, 489.0f, 80.0f };
 
     rcScrollLeft  = { 22.0f, 107.0f, 48.0f, 132.0f };
     rcScrollRight = { w - 48.0f, 107.0f, w - 22.0f, 132.0f };
@@ -1614,18 +1621,21 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         g.setColour(fg); g.drawEllipse(sx0 - 2.2f - 1.85f, sy0 + 2.6f - 1.85f, 3.7f, 3.7f, 1.15f);
     }
 
-    // Master Wet, Output Trim & Master Tilt Tone Compact Sliders (y = 54..80)
+    // Master Wet, Output Trim, Master Tilt Tone & Wet Width Compact Sliders (y = 54..80)
     {
-        float wetNorm  = engine->getMasterWetMix();
-        float outNorm  = engine->getMasterOutTrimNorm();
-        float outDb    = engine->getMasterOutTrimDb();
-        float toneVal  = engine->getMacroTone();
-        float toneNorm = 0.5f + 0.5f * toneVal;
+        float wetNorm   = engine->getMasterWetMix();
+        float outNorm   = engine->getMasterOutTrimNorm();
+        float outDb     = engine->getMasterOutTrimDb();
+        float toneVal   = engine->getMacroTone();
+        float toneNorm  = 0.5f + 0.5f * toneVal;
+        float widthVal  = engine->getWetWidth();
+        float widthNorm = std::clamp(widthVal * 0.5f, 0.0f, 1.0f);
         auto drawMasterPill = [&](const RectF& rc, float frac, const juce::String& label, uint32_t accent, int btnId) {
             bool act = (pressedBtn == btnId ||
                         (btnId == 27 && dragMode == DragMode::MasterWetDrag) ||
                         (btnId == 28 && dragMode == DragMode::MasterOutDrag) ||
-                        (btnId == 32 && dragMode == DragMode::MasterToneDrag));
+                        (btnId == 32 && dragMode == DragMode::MasterToneDrag) ||
+                        (btnId == 34 && dragMode == DragMode::MasterWidthDrag));
             drawAcrylicKey3D(g, rc, 10.0f, 0x4A4068, false, hoverBtn == btnId || act, act, 0.94f);
             g.saveState();
             juce::Path cp; cp.addRoundedRectangle(rc.j(), 10.0f); g.reduceClipRegion(cp);
@@ -1638,15 +1648,17 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 g.fillRect(rc.left, rc.top, rc.w() * std::clamp(frac, 0.0f, 1.0f), rc.h());
             }
             g.restoreState();
-            drawTextFit(g, label, rc, 9.2f, true, colF(0.95f, 0.94f, 1.0f, 0.96f));
+            drawTextFit(g, label, rc, 8.8f, true, colF(0.95f, 0.94f, 1.0f, 0.96f));
         };
-        char wBuf[24], oBuf[24], tBuf[24];
-        std::snprintf(wBuf, sizeof(wBuf), "WET %d%%", static_cast<int>(std::round(wetNorm * 100.0f)));
-        std::snprintf(oBuf, sizeof(oBuf), "OUT %+.1fdB", outDb);
-        std::snprintf(tBuf, sizeof(tBuf), "TONE %+d", static_cast<int>(std::round(toneVal * 100.0f)));
-        drawMasterPill(rcWetPill,  wetNorm,  wBuf, brushRGB, 27);
-        drawMasterPill(rcOutPill,  outNorm,  oBuf, 0x12D0F5, 28);
-        drawMasterPill(rcTonePill, toneNorm, tBuf, 0x36F9D8, 32);
+        char wBuf[24], oBuf[24], tBuf[24], wiBuf[24];
+        std::snprintf(wBuf,  sizeof(wBuf),  "WET %d%%",   static_cast<int>(std::round(wetNorm * 100.0f)));
+        std::snprintf(oBuf,  sizeof(oBuf),  "OUT %+.1fdB", outDb);
+        std::snprintf(tBuf,  sizeof(tBuf),  "TONE %+d",   static_cast<int>(std::round(toneVal * 100.0f)));
+        std::snprintf(wiBuf, sizeof(wiBuf), "WIDE %d%%",  static_cast<int>(std::round(widthVal * 100.0f)));
+        drawMasterPill(rcWetPill,   wetNorm,   wBuf,  brushRGB, 27);
+        drawMasterPill(rcOutPill,   outNorm,   oBuf,  0x12D0F5, 28);
+        drawMasterPill(rcTonePill,  toneNorm,  tBuf,  0x36F9D8, 32);
+        drawMasterPill(rcWidthPill, widthNorm, wiBuf, 0xC77DFF, 34);
     }
 
     // Transport Outer Housing Capsule (Capture | Play | Drag out)
@@ -2507,14 +2519,14 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         g.setFont(juce::Font(juce::FontOptions(11.4f)));
         g.setColour(colF(0.86f, 0.85f, 0.96f, 1.0f));
         g.drawMultiLineText(
-            "1. Capture / Auto-Capture or drop WAV/FLAC/.vxpreset (Right-click -> Trim Silence)\n"
-            "2. SLOT A/B Compare (Right-click Bypass) | Star Favorites | 25 FX + Parallel / WET\n"
-            "3. Per-region WET / Gain / Mix knobs | Right-click Drag out: Save WAVs / WET SUM\n"
+            "1. Capture / Auto-Capture or drop WAV/FLAC/.vxpreset | Starred Favorites Auto-Save\n"
+            "2. SLOT A/B Compare (R-Click Bypass) | WET / OUT / TONE / WIDE M/S Stereo Bus\n"
+            "3. Per-region WET / Gain / Mix knobs (Double-Click resets) | R-Click: Save Phrase WAV\n"
             "4. Keys: Space Play | R Loop | Middle-Drag Pan | Ctrl+E Split | Ctrl+C/V | Del\n"
             "5. More Menu: Chain Presets + 8 User Presets + Load/Save .vxpreset | Save Default",
             static_cast<int>(box.left + 18.0f), static_cast<int>(box.top + 56.0f), static_cast<int>(box.w() - 36.0f));
     } else if (showSettingsModal) {
-        RectF box{ kUiWidth * 0.5f - 205.0f, kUiHeight * 0.5f - 265.0f, kUiWidth * 0.5f + 205.0f, kUiHeight * 0.5f + 265.0f };
+        RectF box{ kUiWidth * 0.5f - 205.0f, kUiHeight * 0.5f - 278.0f, kUiWidth * 0.5f + 205.0f, kUiHeight * 0.5f + 278.0f };
         g.setColour(colF(0.08f, 0.06f, 0.15f, 0.98f)); g.fillRoundedRectangle(box.j(), 14.0f);
         g.setColour(colRGB(0x8F68FF, 0.9f)); g.drawRoundedRectangle(box.j(), 14.0f, 1.4f);
         drawTextFit(g, "Settings & FX Chain", { box.left, box.top + 10.0f, box.right, box.top + 36.0f }, 15.0f, true, colF(1, 1, 1, 1));
@@ -2555,19 +2567,21 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             colRGB(0xFFD15C, 1.0f));
         row(box.top + 404.0f, box.top + 428.0f, juce::String(engine->isWetLowCut() ? "[HPF ON] " : "[OFF] ") + "Wet Low-Cut 90Hz (Mud Cleaner)",
             engine->isWetLowCut() ? colRGB(0x5EFFB2, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
-        row(box.top + 430.0f, box.top + 454.0f, juce::String("[NORM] Normalize Audio Clip (-1.0 dBFS)"),
+        row(box.top + 430.0f, box.top + 454.0f, juce::String(engine->isAutoGainMatch() ? "[MATCH ON] " : "[OFF] ") + "Auto-Gain Match (Equal-Loudness A/B)",
+            engine->isAutoGainMatch() ? colRGB(0x36F9D8, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
+        row(box.top + 456.0f, box.top + 480.0f, juce::String("[NORM] Normalize Audio Clip (-1.0 dBFS)"),
             (engine->getCapturedFrames() > 0) ? colRGB(0x18E8B5, 1.0f) : colF(0.55f, 0.52f, 0.68f, 0.65f));
-        row(box.top + 456.0f, box.top + 480.0f,
+        row(box.top + 482.0f, box.top + 506.0f,
             (defaultSavedFlash > 0.0f) ? juce::String("[SAVED!] Default Settings Stored") : juce::String("[SAVE] Save Current Settings as Default"),
             (defaultSavedFlash > 0.0f) ? colRGB(0x5EFFB2, 1.0f) : colRGB(0xFFD15C, 1.0f));
 
         char sMix[128];
-        std::snprintf(sMix, sizeof(sMix), "6 VST3 Auto | Wet %d%% | Trim %+.1fdB | Tone %+d%% | Pump %d%%",
+        std::snprintf(sMix, sizeof(sMix), "7 VST3 Auto | Wet %d%% | Width %d%% | Trim %+.1fdB | Tone %+d%%",
                       static_cast<int>(std::round(engine->getMasterWetMix() * 100.0f)),
+                      static_cast<int>(std::round(engine->getWetWidth() * 100.0f)),
                       engine->getMasterOutTrimDb(),
-                      static_cast<int>(std::round(engine->getMacroTone() * 100.0f)),
-                      static_cast<int>(std::round(engine->getPumpDepth() * 100.0f)));
-        drawTextFit(g, sMix, { box.left + 12.0f, box.top + 488.0f, box.right - 12.0f, box.bottom - 8.0f },
+                      static_cast<int>(std::round(engine->getMacroTone() * 100.0f)));
+        drawTextFit(g, sMix, { box.left + 12.0f, box.top + 514.0f, box.right - 12.0f, box.bottom - 8.0f },
                     9.8f, true, colF(0.68f, 0.64f, 0.84f, 0.92f));
     }
 }
@@ -2666,6 +2680,7 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
             (hasR && pr.locked)  ? "Unlock Region" : "Lock Region",
             (hasR && pr.parallelBypassChain) ? "Follow Chain (A -> B)" : "Force Parallel (Unlink)",
             "Duplicate Region",
+            "Save Phrase WAV...",
             "Swap Effect  >",
             "Delete Region"
         };
@@ -2855,10 +2870,15 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
             else if (idx == 8) engine->toggleRegionParallelBypass(contextRegionId);
             else if (idx == 9) engine->duplicateRegion(contextRegionId);
             else if (idx == 10) {
+                int rid = contextRegionId;
+                openPopup = PopupKind::None; popupItems.clear();
+                triggerExportPhraseWav(rid);
+                return;
+            } else if (idx == 11) {
                 openPopup = PopupKind::SwapEffect;
                 buildPopupItems(openPopup, eff, EffectParams{});
                 return;
-            } else if (idx == 11) {
+            } else if (idx == 12) {
                 engine->removeRegionById(contextRegionId);
                 multiSelectedIds.clear();
             }
@@ -3027,6 +3047,7 @@ void VoxPaintEditor::updateHoverBtn(float x, float y) {
     else if (rcWetPill.contains(x, y)) hoverBtn = 27;
     else if (rcOutPill.contains(x, y)) hoverBtn = 28;
     else if (rcTonePill.contains(x, y)) hoverBtn = 32;
+    else if (rcWidthPill.contains(x, y)) hoverBtn = 34;
     else if (rcPaintAllBtn.contains(x, y)) hoverBtn = 30;
     else hoverBtn = 0;
 
@@ -3063,6 +3084,47 @@ void VoxPaintEditor::triggerExportToFolder() {
         (void)files;
         safe->repaint();
     });
+}
+
+void VoxPaintEditor::triggerExportPhraseWav(int regionId) {
+    if (!engine || engine->getCapturedFrames() == 0) return;
+    PaintRegion pr;
+    if (!engine->getRegionById(regionId, pr)) return;
+    juce::String defName = juce::String(kEffectMeta[std::clamp(pr.effectId, 0, kNumEffects - 1)].name).toUpperCase().replaceCharacter(' ', '_') + "_PHRASE.wav";
+    exportChooser = std::make_unique<juce::FileChooser>(
+        "Save Selected Phrase WAV",
+        juce::File::getSpecialLocation(juce::File::userDesktopDirectory).getChildFile(defName),
+        "*.wav");
+    auto saveFlags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting;
+    juce::Component::SafePointer<VoxPaintEditor> safe(this);
+    exportChooser->launchAsync(saveFlags, [safe, regionId](const juce::FileChooser& fc) {
+        if (!safe || !safe->engine) return;
+        auto f = fc.getResult();
+        if (f != juce::File()) {
+            if (!f.hasFileExtension(".wav")) f = f.withFileExtension(".wav");
+            safe->engine->exportRegionWavToFile(regionId, f.getFullPathName().toStdString());
+        }
+        safe->repaint();
+    });
+}
+
+void VoxPaintEditor::resetInspectorKnobSlot(int slotId) {
+    if (!engine) return;
+    int selRegId = engine->getSelectedRegionId();
+    int eff = effectiveInspectorEffect();
+    if (slotId == 5 && selRegId >= 0) {
+        engine->pushUndoSnapshot();
+        engine->setRegionGain(selRegId, 1.0f, true);
+    } else if (slotId == 6 && selRegId >= 0) {
+        engine->pushUndoSnapshot();
+        engine->setRegionMix(selRegId, 1.0f, true);
+    } else if (eff >= 0 && slotId >= 0 && slotId <= 4) {
+        EffectParams cur = engine->getActiveParams(selRegId, eff);
+        EffectParams def = makeDefaultParams(eff);
+        setKnobValue(cur, slotId, getKnobValue(def, slotId));
+        if (selRegId >= 0) engine->pushUndoSnapshot();
+        engine->updateRegionParams(selRegId, eff, cur);
+    }
 }
 
 bool VoxPaintEditor::keyPressed(const juce::KeyPress& key) {
@@ -3359,7 +3421,7 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
     }
 
     if (showSettingsModal) {
-        RectF box{ kUiWidth * 0.5f - 205.0f, kUiHeight * 0.5f - 265.0f, kUiWidth * 0.5f + 205.0f, kUiHeight * 0.5f + 265.0f };
+        RectF box{ kUiWidth * 0.5f - 205.0f, kUiHeight * 0.5f - 278.0f, kUiWidth * 0.5f + 205.0f, kUiHeight * 0.5f + 278.0f };
         if (box.contains(x, y)) {
             if (y < box.top + 65.0f)       engine->setHostSyncBpm(!engine->isHostSyncBpm());
             else if (y < box.top + 91.0f)  engine->setLoopPlayback(!engine->isLoopPlayback());
@@ -3393,11 +3455,14 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
                 engine->setWetLowCut(!engine->isWetLowCut());
                 engine->renderAllLanes();
             } else if (y < box.top + 455.0f) {
+                engine->setAutoGainMatch(!engine->isAutoGainMatch());
+                engine->renderAllLanes();
+            } else if (y < box.top + 481.0f) {
                 if (engine->normalizeCapture()) {
                     cachedWordBounds = engine->getWordBoundsSnapshot();
                     cachedWordsFrames = engine->getCapturedFrames();
                 }
-            } else if (y < box.top + 481.0f) {
+            } else if (y < box.top + 507.0f) {
                 if (engine->saveUserDefaults()) defaultSavedFlash = 1.8f;
             }
         } else {
@@ -3464,6 +3529,12 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
         dragMode = DragMode::MasterToneDrag;
         float nv = std::clamp((x - rcTonePill.left) / std::max(1.0f, rcTonePill.w()), 0.0f, 1.0f);
         processor.setMacroToneFromUi(nv * 2.0f - 1.0f);
+        repaint(); return;
+    }
+    if (rcWidthPill.contains(x, y)) {
+        dragMode = DragMode::MasterWidthDrag;
+        float nv = std::clamp((x - rcWidthPill.left) / std::max(1.0f, rcWidthPill.w()), 0.0f, 1.0f);
+        processor.setWetWidthNormFromUi(nv);
         repaint(); return;
     }
 
@@ -3736,6 +3807,10 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
                     buildPopupItems(openPopup, eff, ep);
                     repaint(); return;
                 } else {
+                    if (e.mods.isCommandDown()) {
+                        resetInspectorKnobSlot(s.slotId);
+                        repaint(); return;
+                    }
                     dragMode = DragMode::Knob;
                     activeKnobSlot = s.slotId;
                     knobStartY = y;
@@ -3780,6 +3855,9 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
     } else if (dragMode == DragMode::MasterToneDrag) {
         float nv = std::clamp((mouseX - rcTonePill.left) / std::max(1.0f, rcTonePill.w()), 0.0f, 1.0f);
         processor.setMacroToneFromUi(nv * 2.0f - 1.0f);
+    } else if (dragMode == DragMode::MasterWidthDrag) {
+        float nv = std::clamp((mouseX - rcWidthPill.left) / std::max(1.0f, rcWidthPill.w()), 0.0f, 1.0f);
+        processor.setWetWidthNormFromUi(nv);
     } else if (dragMode == DragMode::Knob && activeKnobSlot >= 0) {
         float nv = std::clamp(knobStartVal + (knobStartY - mouseY) / 105.0f, 0.0f, 1.0f);
         int selRegId = engine->getSelectedRegionId();
@@ -3920,9 +3998,19 @@ void VoxPaintEditor::mouseUp(const juce::MouseEvent& e) {
 void VoxPaintEditor::mouseDoubleClick(const juce::MouseEvent& e) {
     if (!engine) return;
     auto pt = toLogical(e);
-    if (rcWetPill.contains(pt.x, pt.y))  { processor.setWetMixFromUi(1.0f); repaint(); return; }
-    if (rcOutPill.contains(pt.x, pt.y))  { processor.setOutTrimNormFromUi(12.0f / 18.0f); repaint(); return; }
-    if (rcTonePill.contains(pt.x, pt.y)) { processor.setMacroToneFromUi(0.0f); repaint(); return; }
+    if (rcWetPill.contains(pt.x, pt.y))   { processor.setWetMixFromUi(1.0f); repaint(); return; }
+    if (rcOutPill.contains(pt.x, pt.y))   { processor.setOutTrimNormFromUi(12.0f / 18.0f); repaint(); return; }
+    if (rcTonePill.contains(pt.x, pt.y))  { processor.setMacroToneFromUi(0.0f); repaint(); return; }
+    if (rcWidthPill.contains(pt.x, pt.y)) { processor.setWetWidthNormFromUi(0.5f); repaint(); return; }
+    if (rcInspector.contains(pt.x, pt.y) && effectiveInspectorEffect() >= 0) {
+        for (const auto& s : inspSlots) {
+            if (!s.isDropdown && s.rc.contains(pt.x, pt.y)) {
+                resetInspectorKnobSlot(s.slotId);
+                repaint();
+                return;
+            }
+        }
+    }
     if (rcStage.contains(pt.x, pt.y) && engine->getCapturedFrames() > 0) {
         for (size_t i = pillHits.size(); i-- > 0;) {
             if (pillHits[i].rcPill.contains(pt.x, pt.y)) {

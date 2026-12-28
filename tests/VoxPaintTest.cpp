@@ -94,14 +94,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 2. Verify 6 automatable DAW parameters
-    if (proc->getParameters().size() != 6) {
+    // 2. Verify 7 automatable DAW parameters
+    if (proc->getParameters().size() != 7) {
         std::printf("Param count check FAILED: %d\n", proc->getParameters().size());
         return 2;
     }
 
     proc->prepareToPlay(44100.0, 512);
     auto& eng = proc->getEngine();
+    eng.setAutoPersistFavorites(false);
     eng.setLoopPlayback(false);
 
     // 3. Test Capture + Mono->Stereo audio routing + all 25 effects (~12.7s capture)
@@ -329,18 +330,22 @@ int main(int argc, char** argv) {
 
         eng.setExportMode(2);
         eng.setWetLowCut(true);
+        eng.setAutoGainMatch(true);
+        eng.setWetWidth(1.45f);
+        eng.setSavedUiSize(1120, 772, false);
         eng.renderAllLanes();
     }
 
-    // 4. Test VP06 State Recall + Legacy VP02 Backward-Compat + .vxpreset Round-Trip
+    // 4. Test VP07 State Recall + Legacy VP02 Backward-Compat + .vxpreset Round-Trip
     juce::MemoryBlock stateBlock;
     proc->getStateInformation(stateBlock);
     auto proc2 = std::make_unique<VoxPaintProcessor>();
+    proc2->getEngine().setAutoPersistFavorites(false);
     proc2->prepareToPlay(44100.0, 512);
     proc2->setStateInformation(stateBlock.getData(), static_cast<int>(stateBlock.getSize()));
     auto recalledRegs = proc2->getEngine().getRegionsSnapshot();
     if (recalledRegs.size() != eng.getRegionsSnapshot().size()) {
-        std::printf("StateRecallVP06 FAILED (size mismatch %zu vs %zu)\n", recalledRegs.size(), eng.getRegionsSnapshot().size());
+        std::printf("StateRecallVP07 FAILED (size mismatch %zu vs %zu)\n", recalledRegs.size(), eng.getRegionsSnapshot().size());
         return 5;
     }
     if (std::abs(proc2->getEngine().getAutoDuckAmount() - 0.90f) > 0.02f ||
@@ -351,6 +356,10 @@ int main(int argc, char** argv) {
         proc2->getEngine().getPumpMode() != 2 ||
         std::abs(proc2->getEngine().getPumpDepth() - 0.42f) > 0.02f ||
         std::abs(proc2->getEngine().getMacroTone() - 0.35f) > 0.02f ||
+        std::abs(proc2->getEngine().getWetWidth() - 1.45f) > 0.02f ||
+        !proc2->getEngine().isAutoGainMatch() ||
+        proc2->getEngine().getSavedUiWidth() != 1120 ||
+        proc2->getEngine().getSavedUiHeight() != 772 ||
         !proc2->getEngine().isEffectFavorite(kBackverb) ||
         !proc2->getEngine().isEffectFavorite(kVocoder) ||
         recalledRegs.empty() ||
@@ -362,9 +371,12 @@ int main(int argc, char** argv) {
         proc2->getEngine().getExportMode() != 2 ||
         !proc2->getEngine().isWetLowCut() ||
         std::abs(proc2->getEngine().getMasterWetMix() - 0.75f) > 0.02f) {
-        std::printf("StateRecallVP06 FAILED (v3.1 flags/scale/mix/parallel/tone mismatch)\n");
+        std::printf("StateRecallVP07 FAILED (v3.2 flags/width/match/uiSize mismatch)\n");
         return 50;
     }
+    eng.setAutoGainMatch(false);
+    eng.setWetWidth(1.0f);
+    eng.setSavedUiSize(900, 620, false);
     proc->setWetMixFromUi(1.0f);
     proc->setOutTrimNormFromUi(12.0f / 18.0f);
     proc->setPumpDepthFromUi(0.55f);
@@ -575,9 +587,74 @@ int main(int argc, char** argv) {
             eng2.getPumpMode() != 3 || !eng2.isEffectFavorite(kBackverb) ||
             std::abs(eng2.getMasterWetMix() - 0.72f) > 0.01f) return 90;
         defFile.deleteFile();
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f UserDefaults=OK\n",
+
+        // Favorites & Window Size VPF2 round-trip check
+        auto favFile = tempDir.getChildFile("test_prefs.vpf");
+        favFile.deleteFile();
+        std::filesystem::path favPath(favFile.getFullPathName().toStdString());
+        eng2.setFavMask((1u << kBackverb) | (1u << kShimmer));
+        eng2.setSavedUiSize(1240, 854, false);
+        if (!eng2.saveFavoritesToPath(favPath)) return 91;
+        eng2.setFavMask(0u);
+        eng2.setSavedUiSize(900, 620, false);
+        if (!eng2.loadFavoritesFromPath(favPath) ||
+            !eng2.isEffectFavorite(kBackverb) || !eng2.isEffectFavorite(kShimmer) ||
+            eng2.isEffectFavorite(kThrowVox) ||
+            eng2.getSavedUiWidth() != 1240 || eng2.getSavedUiHeight() != 854) return 92;
+        favFile.deleteFile();
+
+        // Single-Phrase WAV Export + Wet Width Mono M/S + Auto-Gain Match check
+        auto phraseFile = tempDir.getChildFile("test_phrase.wav");
+        phraseFile.deleteFile();
+        if (!eng.exportRegionWavToFile(rTrimId, phraseFile.getFullPathName().toStdString()) ||
+            !phraseFile.existsAsFile() || phraseFile.getSize() < 4096) return 93;
+        phraseFile.deleteFile();
+
+        // Wet Stereo Width Mono check (kPanning stereo wet collapses to L==R when width=0)
+        int rPanId = eng.addRegion(kPanning, trimmedR.startSec, trimmedR.endSec);
+        eng.setWetWidth(0.0f);
+        eng.setWithSongMode(true);
+        eng.setPlaying(true);
+        eng.setPlayheadSec(trimmedR.startSec + 0.10);
+        buf.clear();
+        proc->processBlock(buf, midi);
+        float maxStereoDiff = 0.0f;
+        for (int i = 0; i < 512; ++i) {
+            maxStereoDiff = std::max(maxStereoDiff, std::abs(buf.getSample(0, i) - buf.getSample(1, i)));
+        }
+        eng.setWetWidth(1.0f);
+        if (maxStereoDiff > 1e-4f) return 94;
+        if (rPanId >= 0) eng.removeRegionById(rPanId);
+
+        // Auto-Gain Match check on high-drive vocal
+        eng.setAutoGainMatch(false);
+        EffectParams dp = makeDefaultParams(kDrive);
+        dp.knob1 = 0.95f;
+        dp.level = 0.95f;
+        int rDrv = eng.addRegion(kDrive, trimmedR.startSec, trimmedR.endSec);
+        if (rDrv >= 0) eng.updateRegionParams(rDrv, kDrive, dp);
+        eng.setWithSongMode(false);
+        eng.setPlayheadSec(trimmedR.startSec + 0.10);
+        buf.clear();
+        proc->processBlock(buf, midi);
+        float rawDrivePk = buf.getMagnitude(0, 0, 512);
+        eng.setAutoGainMatch(true);
+        eng.renderAllLanes();
+        eng.setPlayheadSec(trimmedR.startSec + 0.10);
+        buf.clear();
+        proc->processBlock(buf, midi);
+        float matchedDrivePk = buf.getMagnitude(0, 0, 512);
+        eng.setAutoGainMatch(false);
+        eng.setPlaying(false);
+        buf.clear();
+        proc->processBlock(buf, midi);
+        if (rDrv >= 0) eng.removeRegionById(rDrv);
+        if (matchedDrivePk >= rawDrivePk * 0.98f || matchedDrivePk < 0.05f) return 95;
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
-                    tailActive, tailMuted, midRampPeak, postRampPeak);
+                    tailActive, tailMuted, midRampPeak, postRampPeak,
+                    maxStereoDiff, rawDrivePk, matchedDrivePk);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

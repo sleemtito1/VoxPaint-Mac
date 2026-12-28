@@ -891,12 +891,14 @@ public:
             s.dryGain = masterDryGain.load();
             s.trimNorm = masterOutTrimNorm.load();
             s.macroTone = macroTone.load();
+            s.wetWidth = wetWidth.load();
             s.pumpDepth = pumpDepth.load();
             s.pumpMode = pumpMode.load();
             s.autoDuck = autoDuckAmount.load();
             s.smartGate = smartGateAmount.load();
             s.chainOverlap = chainOverlapFx.load();
             s.wetLowCut = wetLowCut.load();
+            s.autoGainMatch = autoGainMatch.load();
         };
         saveTo(compareSlots[cur]);
         if (!compareSlots[nxt].populated) {
@@ -912,12 +914,14 @@ public:
             masterDryGain.store(d.dryGain);
             masterOutTrimNorm.store(d.trimNorm);
             macroTone.store(d.macroTone);
+            wetWidth.store(d.wetWidth);
             pumpDepth.store(d.pumpDepth);
             pumpMode.store(d.pumpMode);
             autoDuckAmount.store(d.autoDuck);
             smartGateAmount.store(d.smartGate);
             chainOverlapFx.store(d.chainOverlap);
             wetLowCut.store(d.wetLowCut);
+            autoGainMatch.store(d.autoGainMatch);
             for (const auto& r : regions) nextRegionId = std::max(nextRegionId, r.id + 1);
             selectedRegionId.store(d.selRegId);
             undoStack.clear();
@@ -1019,6 +1023,22 @@ public:
     void setMacroTone(float t) { macroTone.store(std::clamp(t, -1.0f, 1.0f)); }
     float getMacroTone() const { return macroTone.load(); }
 
+    void setWetWidth(float w) { wetWidth.store(std::clamp(w, 0.0f, 2.0f)); }
+    float getWetWidth() const { return wetWidth.load(); }
+
+    void setAutoGainMatch(bool b) { autoGainMatch.store(b); }
+    bool isAutoGainMatch() const { return autoGainMatch.load(); }
+
+    void setSavedUiSize(int w, int h, bool persistPrefs = false) {
+        savedUiWidth.store(std::clamp(w, 760, 1800));
+        savedUiHeight.store(std::clamp(h, 523, 1240));
+        if (persistPrefs && autoPersistFavorites.load()) saveFavorites();
+    }
+    int getSavedUiWidth() const { return savedUiWidth.load(); }
+    int getSavedUiHeight() const { return savedUiHeight.load(); }
+
+    void setAutoPersistFavorites(bool b) { autoPersistFavorites.store(b); }
+
     void setFavMask(uint32_t m) { favMask.store(m & ((1u << kNumEffects) - 1u)); }
     uint32_t getFavMask() const { return favMask.load(); }
     bool isEffectFavorite(int eff) const {
@@ -1029,6 +1049,7 @@ public:
         uint32_t bit = 1u << eff;
         uint32_t cur = favMask.load();
         while (!favMask.compare_exchange_weak(cur, cur ^ bit)) {}
+        if (autoPersistFavorites.load()) saveFavorites();
     }
 
     void getLiveScopePeaks(int numBins, std::vector<float>& outPeaks) const {
@@ -1632,8 +1653,11 @@ public:
             }
 
             float pG = pumpGainForFrame(liveState.liveFrame);
-            float l = byp ? xL : ((xL * dGain + wetL * lvl * wetScale * pG) * outTrim);
-            float r = byp ? xR : ((xR * dGain + wetR * lvl * wetScale * pG) * outTrim);
+            float wW = wetWidth.load();
+            float adjWetL = wetL, adjWetR = wetR;
+            applyWetStereoWidth(adjWetL, adjWetR, wW);
+            float l = byp ? xL : ((xL * dGain + adjWetL * lvl * wetScale * pG) * outTrim);
+            float r = byp ? xR : ((xR * dGain + adjWetR * lvl * wetScale * pG) * outTrim);
             if (!byp) {
                 applyMacroToneSample(l, r, toneVal,
                                      liveState.tiltLoL, liveState.tiltLoR,
@@ -1661,6 +1685,7 @@ public:
         float dryScale = masterDryGain.load();
         float outTrim  = getMasterOutTrimLin();
         float toneVal  = macroTone.load();
+        float wWidth   = wetWidth.load();
 
         auto finishMeters = [&](float preClipMax) {
             double sL = 0.0, sR = 0.0;
@@ -1755,8 +1780,11 @@ public:
                 float r = capR[pos] * muteGain * dryScale;
                 if (lock.owns_lock() && eff >= 0 && eff < kNumEffects && pos < laneL[eff].size()) {
                     float pg = pumpGainForFrame(pos);
-                    l += laneL[eff][pos] * wetScale * pg * slotXfade;
-                    r += laneR[eff][pos] * wetScale * pg * slotXfade;
+                    float awL = laneL[eff][pos] * pg;
+                    float awR = laneR[eff][pos] * pg;
+                    applyWetStereoWidth(awL, awR, wWidth);
+                    l += awL * wetScale * slotXfade;
+                    r += awR * wetScale * slotXfade;
                 }
                 l *= outTrim; r *= outTrim;
                 applyMacroToneSample(l, r, toneVal,
@@ -1831,6 +1859,7 @@ public:
                             wR += laneR[e][pos] * pg;
                         }
                     }
+                    applyWetStereoWidth(wL, wR, wWidth);
                 }
                 float l = (dryL + wL * wetScale * slotXfade) * outTrim;
                 float r = (dryR + wR * wetScale * slotXfade) * outTrim;
@@ -1878,6 +1907,7 @@ public:
                     for (int e = 0; e < kNumEffects; ++e) {
                         if (pos < laneL[e].size()) { wL += laneL[e][pos] * pg; wR += laneR[e][pos] * pg; }
                     }
+                    applyWetStereoWidth(wL, wR, wWidth);
                     l = (l + wL * wetScale * slotXfade) * outTrim;
                     r = (r + wR * wetScale * slotXfade) * outTrim;
                     applyMacroToneSample(l, r, toneVal,
@@ -2773,6 +2803,7 @@ public:
         if (exMode == 1 || exMode == 2) {
             float drySc = (exMode == 2) ? 0.0f : masterDryGain.load();
             float wetSc = masterWetMix.load();
+            float wW    = wetWidth.load();
             float trim  = getMasterOutTrimLin();
             float mTone = macroTone.load();
             Biquad exLoL, exLoR, exHiL, exHiR;
@@ -2786,6 +2817,7 @@ public:
                 for (int e = 0; e < kNumEffects; ++e) {
                     if (i < laneL[e].size()) { wL += laneL[e][i] * pg; wR += laneR[e][i] * pg; }
                 }
+                applyWetStereoWidth(wL, wR, wW);
                 float ml = (l + wL * wetSc) * trim;
                 float mr = (r + wR * wetSc) * trim;
                 applyMacroToneSample(ml, mr, mTone, exLoL, exLoR, exHiL, exHiR, exLastT, exLastSr);
@@ -2820,6 +2852,65 @@ public:
             if (writeWav(fn, capL.data(), capR.data(), total)) outFiles.push_back(fn);
         }
         return outFiles;
+    }
+
+    bool exportRegionWavToFile(int regionId, const std::string& wavPath) {
+        WinLockGuard lock(dataMutex);
+        renderAllLanesLocked();
+        size_t total = capturedFrames.load();
+        if (total == 0) return false;
+        PaintRegion tgt{};
+        bool found = false;
+        for (const auto& r : regions) {
+            if (r.id == regionId) { tgt = r; found = true; break; }
+        }
+        if (!found) return false;
+
+        double tailSec = 0.55;
+        if (tgt.effectId == kThrowVox || tgt.effectId == kShimmer || tgt.effectId == kFreeze ||
+            tgt.effectId == kJetSweep || tgt.effectId == kBackverb) {
+            tailSec = 3.2;
+        } else if (tgt.effectId == kSlapback || tgt.effectId == kOrbit8D || tgt.effectId == kDoubler ||
+                   tgt.effectId == kWarp || tgt.effectId == kPrism || tgt.effectId == kHarmony) {
+            tailSec = 1.6;
+        }
+        size_t s0 = std::min<size_t>(total - 1u, static_cast<size_t>(std::max(0.0, tgt.startSec * sampleRate)));
+        size_t coreEnd = std::min<size_t>(total, static_cast<size_t>(std::max(0.0, tgt.endSec * sampleRate)));
+        size_t s1 = std::min<size_t>(total, static_cast<size_t>(std::max(0.0, (tgt.endSec + tailSec) * sampleRate)));
+        if (s1 <= s0 + 16u) return false;
+
+        int exMode = exportMode.load();
+        float drySc = (exMode == 2 || tgt.killDry) ? 0.0f : masterDryGain.load();
+        float wetSc = masterWetMix.load();
+        float wW    = wetWidth.load();
+        float trim  = getMasterOutTrimLin();
+        float mTone = macroTone.load();
+        Biquad loL, loR, hiL, hiR;
+        double lastT = -99.0, lastSr = 0.0;
+        size_t outLen = s1 - s0;
+        std::vector<float> outL(outLen, 0.0f), outR(outLen, 0.0f);
+        size_t activeLast = (coreEnd > s0) ? (coreEnd - s0) : outLen;
+        for (size_t i = 0; i < outLen; ++i) {
+            size_t pos = s0 + i;
+            float mg = (pos < dryMuteGain.size()) ? dryMuteGain[pos] : 1.0f;
+            float dl = capL[pos] * mg * drySc;
+            float dr = capR[pos] * mg * drySc;
+            float pg = pumpGainForFrame(pos);
+            float wl = (pos < laneL[tgt.effectId].size()) ? laneL[tgt.effectId][pos] * pg : 0.0f;
+            float wr = (pos < laneR[tgt.effectId].size()) ? laneR[tgt.effectId][pos] * pg : 0.0f;
+            applyWetStereoWidth(wl, wr, wW);
+            float ml = (dl + wl * wetSc) * trim;
+            float mr = (dr + wr * wetSc) * trim;
+            applyMacroToneSample(ml, mr, mTone, loL, loR, hiL, hiR, lastT, lastSr);
+            outL[i] = softLimit(ml);
+            outR[i] = softLimit(mr);
+            if (std::max(std::abs(outL[i]), std::abs(outR[i])) > 3e-4f) activeLast = std::max(activeLast, i + 1u);
+        }
+        size_t trimmedLen = std::min(outLen, std::max(activeLast + static_cast<size_t>(0.025 * sampleRate),
+                                                      (coreEnd > s0) ? (coreEnd - s0) : static_cast<size_t>(64u)));
+        return export24Bit.load()
+            ? writeStereoWav24(wavPath, outL.data(), outR.data(), trimmedLen, static_cast<uint32_t>(sampleRate))
+            : writeStereoWav32(wavPath, outL.data(), outR.data(), trimmedLen, static_cast<uint32_t>(sampleRate));
     }
 
     // Full Project Recall Serialization (VP03 + backward-compatible VP02/VP01 readers)
@@ -2869,7 +2960,7 @@ public:
             const uint8_t* b = static_cast<const uint8_t*>(p);
             out.insert(out.end(), b, b + n);
         };
-        uint32_t magic = 0x56503036u; // VP06 (backward-compat VP01..VP05 readers)
+        uint32_t magic = 0x56503037u; // VP07 (backward-compat VP01..VP06 readers)
         appendBytes(&magic, 4);
         uint32_t flags = 0;
         if (syncHostBpm.load())         flags |= 1u << 0;
@@ -2886,6 +2977,7 @@ public:
         if (liveFxEnabled.load())       flags |= 1u << 11;
         if (exportMode.load() == 2)     flags |= 1u << 12;
         if (wetLowCut.load())           flags |= 1u << 13;
+        if (autoGainMatch.load())       flags |= 1u << 14;
         appendBytes(&flags, 4);
         int32_t snMode = snapMode.load();
         int32_t stBar  = captureStartBar.load();
@@ -2904,6 +2996,9 @@ public:
         float pDepth = pumpDepth.load();
         float mTone = macroTone.load();
         uint32_t fMask = favMask.load();
+        float wWidth = wetWidth.load();
+        int32_t uiW = savedUiWidth.load();
+        int32_t uiH = savedUiHeight.load();
         appendBytes(&b, 8);
         appendBytes(&recSr, 8);
         appendBytes(&wet, 4);
@@ -2918,6 +3013,9 @@ public:
         appendBytes(&pDepth, 4);
         appendBytes(&mTone, 4);
         appendBytes(&fMask, 4);
+        appendBytes(&wWidth, 4);
+        appendBytes(&uiW, 4);
+        appendBytes(&uiH, 4);
 
         uint32_t numEff = kNumEffects;
         appendBytes(&numEff, 4);
@@ -3009,21 +3107,23 @@ public:
         }
 
         if (magic != 0x56503032u && magic != 0x56503033u && magic != 0x56503034u &&
-            magic != 0x56503035u && magic != 0x56503036u) return false;
-        const bool isV3Plus = (magic >= 0x56503033u && magic <= 0x56503036u);
-        const bool isV4Plus = (magic >= 0x56503034u && magic <= 0x56503036u);
-        const bool isV5Plus = (magic == 0x56503035u || magic == 0x56503036u);
-        const bool isV6     = (magic == 0x56503036u);
+            magic != 0x56503035u && magic != 0x56503036u && magic != 0x56503037u) return false;
+        const bool isV3Plus = (magic >= 0x56503033u && magic <= 0x56503037u);
+        const bool isV4Plus = (magic >= 0x56503034u && magic <= 0x56503037u);
+        const bool isV5Plus = (magic >= 0x56503035u && magic <= 0x56503037u);
+        const bool isV6     = (magic >= 0x56503036u && magic <= 0x56503037u);
+        const bool isV7     = (magic == 0x56503037u);
         uint32_t flags = 0, fMask = 0u;
-        int32_t snMode = 0, stBar = 1, selId = -1, genre = 0, mKey = 0, mScale = 0, pMode = 0;
+        int32_t snMode = 0, stBar = 1, selId = -1, genre = 0, mKey = 0, mScale = 0, pMode = 0, uiW = 900, uiH = 620;
         double b = 140.0, recSr = 44100.0;
-        float wet = 1.0f, dry = 1.0f, trimN = 12.0f / 18.0f, duck = 0.0f, gate = 0.0f, pDepth = 0.55f, mTone = 0.0f;
+        float wet = 1.0f, dry = 1.0f, trimN = 12.0f / 18.0f, duck = 0.0f, gate = 0.0f, pDepth = 0.55f, mTone = 0.0f, wWidth = 1.0f;
         if (!readBytes(&flags, 4) || !readBytes(&snMode, 4) || !readBytes(&stBar, 4) || !readBytes(&selId, 4)) return false;
         if (!readBytes(&b, 8) || !readBytes(&recSr, 8) || !readBytes(&wet, 4) || !readBytes(&dry, 4) || !readBytes(&trimN, 4)) return false;
         if (isV3Plus && !readBytes(&duck, 4)) return false;
         if (isV4Plus && (!readBytes(&gate, 4) || !readBytes(&genre, 4))) return false;
         if (isV5Plus && (!readBytes(&mKey, 4) || !readBytes(&mScale, 4) || !readBytes(&pMode, 4) || !readBytes(&pDepth, 4))) return false;
         if (isV6     && (!readBytes(&mTone, 4) || !readBytes(&fMask, 4))) return false;
+        if (isV7     && (!readBytes(&wWidth, 4) || !readBytes(&uiW, 4) || !readBytes(&uiH, 4))) return false;
 
         uint32_t numEff = 0;
         if (!readBytes(&numEff, 4)) return false;
@@ -3129,6 +3229,7 @@ public:
         chainOverlapFx.store((isV5Plus && (flags & (1u << 10)) != 0) ? ((flags & (1u << 9)) != 0) : true);
         liveFxEnabled.store(isV6 ? ((flags & (1u << 11)) != 0) : false);
         wetLowCut.store((flags & (1u << 13)) != 0);
+        autoGainMatch.store(isV7 ? ((flags & (1u << 14)) != 0) : false);
         snapMode.store(std::clamp<int>(snMode, 0, 3));
         captureStartBar.store(std::max<int>(1, stBar));
         masterWetMix.store(std::clamp(wet, 0.0f, 1.0f));
@@ -3142,7 +3243,15 @@ public:
         pumpMode.store(isV5Plus ? std::clamp<int>(pMode, 0, 3) : 0);
         pumpDepth.store(isV5Plus ? std::clamp(pDepth, 0.0f, 1.0f) : 0.55f);
         macroTone.store(isV6 ? std::clamp(mTone, -1.0f, 1.0f) : 0.0f);
+        wetWidth.store(isV7 ? std::clamp(wWidth, 0.0f, 2.0f) : 1.0f);
+        if (isV7) {
+            savedUiWidth.store(std::clamp<int>(uiW, 760, 1800));
+            savedUiHeight.store(std::clamp<int>(uiH, 523, 1240));
+        }
         favMask.store(isV6 ? (fMask & ((1u << kNumEffects) - 1u)) : 0u);
+        if (autoPersistFavorites.load()) {
+            loadFavoritesMaskOnly(getFavoritesPath());
+        }
 
         WinLockGuard lock(dataMutex);
         if (capL.empty()) prepare(sampleRate);
@@ -3437,12 +3546,79 @@ public:
         uint32_t favMaskVal = 0u;
     };
 
+    struct UserDefaultsV2 {
+        UserDefaultsV1 v1{};
+        float wetWidthVal = 1.0f;
+        int32_t uiWidthVal = 900;
+        int32_t uiHeightVal = 620;
+    };
+
+    struct UserPrefsV2 {
+        uint32_t magic = 0x56504632u; // VPF2
+        uint32_t favMaskVal = 0u;
+        int32_t uiWidthVal = 900;
+        int32_t uiHeightVal = 620;
+    };
+
     static std::filesystem::path getUserDefaultsPath() {
         return pathFromUtf8(getUserPresetDir()) / "defaults.vpd";
     }
 
+    static std::filesystem::path getFavoritesPath() {
+        return pathFromUtf8(getUserPresetDir()) / "favorites.vpf";
+    }
+
+    bool saveFavoritesToPath(const std::filesystem::path& p) const {
+        UserPrefsV2 pr{};
+        pr.favMaskVal  = favMask.load();
+        pr.uiWidthVal  = savedUiWidth.load();
+        pr.uiHeightVal = savedUiHeight.load();
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        ofs.write(reinterpret_cast<const char*>(&pr), sizeof(pr));
+        return ofs.good();
+    }
+
+    bool saveFavorites() const {
+        return saveFavoritesToPath(getFavoritesPath());
+    }
+
+    bool loadFavoritesMaskOnly(const std::filesystem::path& p) {
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) return false;
+        UserPrefsV2 pr{};
+        ifs.read(reinterpret_cast<char*>(&pr), sizeof(pr));
+        if (ifs.gcount() >= 8 && (pr.magic == 0x56504631u || pr.magic == 0x56504632u)) {
+            favMask.store(pr.favMaskVal & ((1u << kNumEffects) - 1u));
+            return true;
+        }
+        return false;
+    }
+
+    bool loadFavoritesFromPath(const std::filesystem::path& p) {
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) return false;
+        UserPrefsV2 pr{};
+        ifs.read(reinterpret_cast<char*>(&pr), sizeof(pr));
+        if (ifs.gcount() >= 8 && (pr.magic == 0x56504631u || pr.magic == 0x56504632u)) {
+            favMask.store(pr.favMaskVal & ((1u << kNumEffects) - 1u));
+            if (pr.magic == 0x56504632u && ifs.gcount() >= static_cast<std::streamsize>(sizeof(UserPrefsV2))) {
+                savedUiWidth.store(std::clamp<int>(pr.uiWidthVal, 760, 1800));
+                savedUiHeight.store(std::clamp<int>(pr.uiHeightVal, 523, 1240));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool loadFavorites() {
+        return loadFavoritesFromPath(getFavoritesPath());
+    }
+
     bool saveUserDefaultsToPath(const std::filesystem::path& p) const {
-        UserDefaultsV1 d{};
+        UserDefaultsV2 d2{};
+        auto& d = d2.v1;
+        d.magic = 0x56504432u; // VPD2
         uint32_t fl = 0u;
         if (syncHostBpm.load())         fl |= 1u << 0;
         if (loopPlayback.load())        fl |= 1u << 1;
@@ -3453,6 +3629,7 @@ public:
         if (limiterEnabled.load())      fl |= 1u << 6;
         if (chainOverlapFx.load())      fl |= 1u << 7;
         if (autoCaptureOnPlay.load())   fl |= 1u << 8;
+        if (autoGainMatch.load())       fl |= 1u << 9;
         d.flags         = fl;
         d.exportModeVal = exportMode.load();
         d.snapModeVal   = snapMode.load();
@@ -3464,9 +3641,12 @@ public:
         d.masterWet     = masterWetMix.load();
         d.macroToneVal  = macroTone.load();
         d.favMaskVal    = favMask.load();
+        d2.wetWidthVal  = wetWidth.load();
+        d2.uiWidthVal   = savedUiWidth.load();
+        d2.uiHeightVal  = savedUiHeight.load();
         std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
-        ofs.write(reinterpret_cast<const char*>(&d), sizeof(d));
+        ofs.write(reinterpret_cast<const char*>(&d2), sizeof(d2));
         return ofs.good();
     }
 
@@ -3477,8 +3657,12 @@ public:
     bool loadUserDefaultsFromPath(const std::filesystem::path& p) {
         std::ifstream ifs(p, std::ios::binary);
         if (!ifs) return false;
-        UserDefaultsV1 d{};
-        if (!ifs.read(reinterpret_cast<char*>(&d), sizeof(d)) || d.magic != 0x56504431u) return false;
+        UserDefaultsV2 d2{};
+        ifs.read(reinterpret_cast<char*>(&d2), sizeof(d2));
+        auto got = ifs.gcount();
+        const auto& d = d2.v1;
+        if (got < static_cast<std::streamsize>(sizeof(UserDefaultsV1))) return false;
+        if (d.magic != 0x56504431u && d.magic != 0x56504432u) return false;
         syncHostBpm.store((d.flags & (1u << 0)) != 0);
         loopPlayback.store((d.flags & (1u << 1)) != 0);
         withSongMode.store((d.flags & (1u << 2)) != 0);
@@ -3488,6 +3672,7 @@ public:
         limiterEnabled.store((d.flags & (1u << 6)) != 0);
         chainOverlapFx.store((d.flags & (1u << 7)) != 0);
         autoCaptureOnPlay.store((d.flags & (1u << 8)) != 0);
+        autoGainMatch.store((d.flags & (1u << 9)) != 0);
         exportMode.store(std::clamp<int>(d.exportModeVal, 0, 2));
         snapMode.store(std::clamp<int>(d.snapModeVal, 0, 3));
         presetGenre.store(std::clamp<int>(d.genreVal, 0, 5));
@@ -3498,6 +3683,11 @@ public:
         masterWetMix.store(std::clamp(d.masterWet, 0.0f, 1.0f));
         macroTone.store(std::clamp(d.macroToneVal, -1.0f, 1.0f));
         favMask.store(d.favMaskVal & ((1u << kNumEffects) - 1u));
+        if (d.magic == 0x56504432u && got >= static_cast<std::streamsize>(sizeof(UserDefaultsV2))) {
+            wetWidth.store(std::clamp(d2.wetWidthVal, 0.0f, 2.0f));
+            savedUiWidth.store(std::clamp<int>(d2.uiWidthVal, 760, 1800));
+            savedUiHeight.store(std::clamp<int>(d2.uiHeightVal, 523, 1240));
+        }
         return true;
     }
 
@@ -3547,7 +3737,20 @@ private:
     std::atomic<bool>  liveFxEnabled{false};
     std::atomic<int>   liveEffectId{kBackverb};
     std::atomic<float> macroTone{0.0f};
+    std::atomic<float> wetWidth{1.0f};
+    std::atomic<bool>  autoGainMatch{false};
+    std::atomic<int>   savedUiWidth{900};
+    std::atomic<int>   savedUiHeight{620};
+    std::atomic<bool>  autoPersistFavorites{true};
     std::atomic<uint32_t> favMask{0u};
+
+    static void applyWetStereoWidth(float& wL, float& wR, float width) {
+        if (std::abs(width - 1.0f) <= 0.005f) return;
+        float mid  = 0.5f * (wL + wR);
+        float side = 0.5f * (wL - wR) * width;
+        wL = mid + side;
+        wR = mid - side;
+    }
     EffectParams liveDefaultParams[kNumEffects];
     std::atomic<float> liveGrDb{0.0f};
     struct CompareSlot {
@@ -3556,9 +3759,9 @@ private:
         int selRegId = -1;
         EffectParams defs[kNumEffects]{};
         float wetMix = 1.0f, dryGain = 1.0f, trimNorm = 12.0f / 18.0f;
-        float macroTone = 0.0f, pumpDepth = 0.55f, autoDuck = 0.0f, smartGate = 0.0f;
+        float macroTone = 0.0f, wetWidth = 1.0f, pumpDepth = 0.55f, autoDuck = 0.0f, smartGate = 0.0f;
         int pumpMode = 0;
-        bool chainOverlap = true, wetLowCut = false;
+        bool chainOverlap = true, wetLowCut = false, autoGainMatch = false;
     };
     CompareSlot compareSlots[2];
     std::atomic<int> compareSlot{0};
@@ -3696,6 +3899,7 @@ private:
                 snap.duckAmt = autoDuckAmount.load();
                 snap.doChain = chainOverlapFx.load();
                 snap.useLowCut = wetLowCut.load();
+                snap.useGainMatch = autoGainMatch.load();
                 snap.keyIdx = musicalKey.load();
                 snap.scaleIdx = musicalScale.load();
                 snap.regs = regions;
@@ -3710,7 +3914,7 @@ private:
             std::atomic<int> kAtom{ snap.keyIdx };
             std::atomic<int> sAtom{ snap.scaleIdx };
             synthesizeSnapshot(snap.srcL, snap.srcR, snap.total, snap.sr, snap.curBpm,
-                               snap.gateAmt, snap.duckAmt, snap.doChain, snap.useLowCut,
+                               snap.gateAmt, snap.duckAmt, snap.doChain, snap.useLowCut, snap.useGainMatch,
                                kAtom, sAtom, snap.regs,
                                out.laneL, out.laneR, out.ovL, out.ovR, out.dryMuteGain);
             if (asyncStop.load()) break;
@@ -4434,6 +4638,7 @@ private:
         float duckAmt = 0.0f;
         bool doChain = true;
         bool useLowCut = false;
+        bool useGainMatch = false;
         int keyIdx = 0;
         int scaleIdx = 0;
         std::vector<float> srcL, srcR;
@@ -4442,7 +4647,7 @@ private:
 
     static void synthesizeSnapshot(const std::vector<float>& srcCapL, const std::vector<float>& srcCapR,
                                    size_t total, double synthSr, double curBpm,
-                                   float gateAmt, float duckAmt, bool doChain, bool useLowCut,
+                                   float gateAmt, float duckAmt, bool doChain, bool useLowCut, bool useGainMatch,
                                    const std::atomic<int>& synthKey, const std::atomic<int>& synthScale,
                                    const std::vector<PaintRegion>& srcRegs,
                                    std::vector<float> dstLaneL[kNumEffects], std::vector<float> dstLaneR[kNumEffects],
@@ -4593,7 +4798,7 @@ private:
             const std::vector<float>& chInR = useChainBus ? busR : srcCapR;
 
             std::vector<float> savedLaneL, savedLaneR, savedDryMute;
-            if (rMix < 0.999f) {
+            if (rMix < 0.999f || useGainMatch) {
                 savedLaneL   = dstLaneL[reg.effectId];
                 savedLaneR   = dstLaneR[reg.effectId];
                 savedDryMute = dstDryMute;
@@ -6099,6 +6304,40 @@ private:
                     dstDryMute[i] = savedDryMute[i] * invMix + dstDryMute[i] * rMix;
                 }
             }
+            if (useGainMatch && len > 32) {
+                double drySq = 0.0, mixSq = 0.0;
+                for (size_t i = 0; i < len; ++i) {
+                    size_t idx = s0 + i;
+                    float dL = srcCapL[idx], dR = srcCapR[idx];
+                    float mG = dstDryMute[idx];
+                    float aL = dstLaneL[reg.effectId][idx] - savedLaneL[idx];
+                    float aR = dstLaneR[reg.effectId][idx] - savedLaneR[idx];
+                    float cL = dL * mG + aL;
+                    float cR = dR * mG + aR;
+                    drySq += static_cast<double>(dL * dL + dR * dR);
+                    mixSq += static_cast<double>(cL * cL + cR * cR);
+                }
+                if (drySq > 1e-4 && mixSq > 1e-4) {
+                    float rmsRatio = static_cast<float>(std::sqrt(drySq / mixSq));
+                    float matchG = std::clamp(rmsRatio, 0.35f, 1.65f);
+                    if (std::abs(matchG - 1.0f) > 0.02f) {
+                        size_t tailEnd = std::min<size_t>(total, s1 + static_cast<size_t>(4.0 * synthSr));
+                        size_t edgeFade = std::min<size_t>(128u, len / 4u);
+                        for (size_t idx = s0; idx < tailEnd; ++idx) {
+                            float env = 1.0f;
+                            if (edgeFade > 0 && idx < s0 + edgeFade) {
+                                env = static_cast<float>(idx - s0) / static_cast<float>(edgeFade);
+                            }
+                            float sc = 1.0f + (matchG - 1.0f) * env;
+                            dstLaneL[reg.effectId][idx] = savedLaneL[idx] + (dstLaneL[reg.effectId][idx] - savedLaneL[idx]) * sc;
+                            dstLaneR[reg.effectId][idx] = savedLaneR[idx] + (dstLaneR[reg.effectId][idx] - savedLaneR[idx]) * sc;
+                            if (idx < s1 && matchG < 1.0f) {
+                                dstDryMute[idx] *= (1.0f + (matchG - 1.0f) * env);
+                            }
+                        }
+                    }
+                }
+            }
             if (doChain) {
                 if (regPass == 1) {
                     deferredPassSpans.emplace_back(reg.startSec, reg.endSec);
@@ -6215,9 +6454,10 @@ private:
         float duckAmt = autoDuckAmount.load();
         bool doChain = chainOverlapFx.load();
         bool useLowCut = wetLowCut.load();
+        bool useGainMatch = autoGainMatch.load();
         std::atomic<int> kSync{ musicalKey.load() };
         std::atomic<int> sSync{ musicalScale.load() };
-        synthesizeSnapshot(capL, capR, total, sr, curBpm, gateAmt, duckAmt, doChain, useLowCut,
+        synthesizeSnapshot(capL, capR, total, sr, curBpm, gateAmt, duckAmt, doChain, useLowCut, useGainMatch,
                            kSync, sSync, regions,
                            tmp.laneL, tmp.laneR, tmp.ovL, tmp.ovR, tmp.dryMuteGain);
         commitRenderOutputsLocked(tmp);

@@ -32,6 +32,10 @@ VoxPaintProcessor::VoxPaintProcessor()
         juce::ParameterID{ "macroTone", 1 }, "Master Tone",
         juce::NormalisableRange<float>(-100.0f, 100.0f, 0.5f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel("%"));
+    paramWetWidth = new juce::AudioParameterFloat(
+        juce::ParameterID{ "wetWidth", 1 }, "Wet Width",
+        juce::NormalisableRange<float>(0.0f, 200.0f, 0.5f), 100.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%"));
 
     addParameter(paramBypass);
     addParameter(paramWet);
@@ -39,6 +43,7 @@ VoxPaintProcessor::VoxPaintProcessor()
     addParameter(paramTrim);
     addParameter(paramPumpDepth);
     addParameter(paramMacroTone);
+    addParameter(paramWetWidth);
 
     paramBypass->addListener(this);
     paramWet->addListener(this);
@@ -46,9 +51,11 @@ VoxPaintProcessor::VoxPaintProcessor()
     paramTrim->addListener(this);
     paramPumpDepth->addListener(this);
     paramMacroTone->addListener(this);
+    paramWetWidth->addListener(this);
 
     engine.prepare(44100.0);
     engine.loadUserDefaults();
+    engine.loadFavorites();
     syncParamsFromEngine();
 }
 
@@ -59,6 +66,7 @@ VoxPaintProcessor::~VoxPaintProcessor() {
     paramTrim->removeListener(this);
     paramPumpDepth->removeListener(this);
     paramMacroTone->removeListener(this);
+    paramWetWidth->removeListener(this);
 }
 
 bool VoxPaintProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
@@ -141,6 +149,7 @@ void VoxPaintProcessor::parameterValueChanged(int parameterIndex, float) {
         case 3: engine.setMasterOutTrimNorm((paramTrim->get() + 12.0f) / 18.0f); break;
         case 4: engine.setPumpDepth(paramPumpDepth->get() / 100.0f); break;
         case 5: engine.setMacroTone(paramMacroTone->get() / 100.0f); break;
+        case 6: engine.setWetWidth(paramWetWidth->get() / 100.0f); break;
         default: break;
     }
 }
@@ -194,6 +203,16 @@ void VoxPaintProcessor::setMacroToneFromUi(float toneNeg1To1) {
     }
 }
 
+void VoxPaintProcessor::setWetWidthNormFromUi(float norm01) {
+    float v = std::clamp(norm01, 0.0f, 1.0f);
+    engine.setWetWidth(v * 2.0f);
+    if (paramWetWidth) {
+        paramWetWidth->beginChangeGesture();
+        paramWetWidth->setValueNotifyingHost(v);
+        paramWetWidth->endChangeGesture();
+    }
+}
+
 void VoxPaintProcessor::toggleCompareSlotFromUi() {
     engine.toggleCompareSlotAB();
     syncParamsFromEngine();
@@ -207,6 +226,7 @@ void VoxPaintProcessor::syncParamsFromEngine() {
     if (paramTrim)      *paramTrim      = engine.getMasterOutTrimDb();
     if (paramPumpDepth) *paramPumpDepth = engine.getPumpDepth() * 100.0f;
     if (paramMacroTone) *paramMacroTone = engine.getMacroTone() * 100.0f;
+    if (paramWetWidth)  *paramWetWidth  = engine.getWetWidth() * 100.0f;
     syncingFromState.store(false);
 }
 

@@ -104,6 +104,7 @@ private:
     bool showSettingsModal = false;
     bool dragOutTriggered = false;
     bool brushOsCursorHidden = false;
+    bool editorInteractiveReady = false;
 #ifdef _WIN32
     void* attachedPeerHwnd = nullptr;
 #endif
@@ -141,7 +142,7 @@ private:
     double viewStartSec = 0.0;
     double viewDurSec = 10.0;
 
-    enum class DragMode { None = 0, PaintNew, MoveRegion, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, ScrubPlayhead, BpmDrag, MasterWetDrag, MasterOutDrag, MasterToneDrag, PanView, ScrollbarDrag };
+    enum class DragMode { None = 0, PaintNew, MoveRegion, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, ScrubPlayhead, BpmDrag, MasterWetDrag, MasterOutDrag, MasterToneDrag, MasterWidthDrag, PanView, ScrollbarDrag };
     DragMode dragMode = DragMode::None;
     int dragRegionId = -1;
     int activeKnobSlot = -1;
@@ -174,7 +175,7 @@ private:
     std::vector<PillHit> pillHits;
     std::vector<std::string> cachedUserPresets;
 
-    RectF rcLogo{}, rcSig{}, rcWetPill{}, rcOutPill{}, rcTonePill{};
+    RectF rcLogo{}, rcSig{}, rcWetPill{}, rcOutPill{}, rcTonePill{}, rcWidthPill{};
     RectF rcSnapBtn{}, rcVibeBtn{}, rcBypassBtn{}, rcUndo{}, rcRedo{}, rcClear{}, rcBpm{}, rcHelp{}, rcSettings{};
     RectF rcCapture{}, rcPlay{}, rcDragOut{};
     RectF rcScrollLeft{}, rcScrollRight{}, rcCarousel{};
@@ -208,6 +209,8 @@ private:
     void applyPopupSelection(int idx);
     void triggerDragOut();
     void triggerExportToFolder();
+    void triggerExportPhraseWav(int regionId);
+    void resetInspectorKnobSlot(int slotId);
 
     void spawnDust(float x, float y, uint32_t rgb, float scale);
     void spawnSplash(float x, float y, uint32_t rgb, float scale, int n);
