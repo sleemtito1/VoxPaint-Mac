@@ -6,8 +6,73 @@
 #include <cstring>
 #include <memory>
 
-int main(int argc, char**) {
-    (void)argc;
+static bool verifyHostedBundle(const juce::File& bundleFile) {
+    juce::String path = bundleFile.getFullPathName();
+    std::unique_ptr<juce::AudioPluginFormat> fmt;
+#if JUCE_PLUGINHOST_VST3
+    if (bundleFile.hasFileExtension("vst3"))
+        fmt = std::make_unique<juce::VST3PluginFormat>();
+#endif
+#if JUCE_MAC && JUCE_PLUGINHOST_AU
+    if (bundleFile.hasFileExtension("component"))
+        fmt = std::make_unique<juce::AudioUnitPluginFormat>();
+#endif
+    if (!fmt) {
+        std::printf("HostedVerify skipped unsupported bundle: %s\n", path.toRawUTF8());
+        return false;
+    }
+    juce::OwnedArray<juce::PluginDescription> descs;
+    fmt->findAllTypesForFile(descs, path);
+    if (descs.isEmpty()) {
+        std::printf("HostedVerify FAILED: no plugin descriptors in %s\n", path.toRawUTF8());
+        return false;
+    }
+    const auto* d = descs[0];
+    std::printf("HostedVerify found name='%s' format='%s' vendor='%s' uid=0x%x\n",
+                d->name.toRawUTF8(), d->pluginFormatName.toRawUTF8(),
+                d->manufacturerName.toRawUTF8(), static_cast<unsigned>(d->uniqueId));
+
+    juce::String err;
+    auto inst = fmt->createInstanceFromDescription(*d, 44100.0, 512, err);
+    if (!inst) {
+        std::printf("HostedVerify FAILED createInstance: %s\n", err.toRawUTF8());
+        return false;
+    }
+    inst->setPlayConfigDetails(2, 2, 44100.0, 512);
+    inst->prepareToPlay(44100.0, 512);
+    juce::AudioBuffer<float> abuf(2, 512);
+    abuf.clear();
+    for (int i = 0; i < 512; ++i) {
+        float s = 0.25f * std::sin(2.0f * 3.1415926f * 440.0f * static_cast<float>(i) / 44100.0f);
+        abuf.setSample(0, i, s);
+        abuf.setSample(1, i, s);
+    }
+    juce::MidiBuffer midi;
+    inst->processBlock(abuf, midi);
+    float pk = abuf.getMagnitude(0, 0, 512);
+    juce::MemoryBlock state;
+    inst->getStateInformation(state);
+    inst->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+
+    std::unique_ptr<juce::AudioProcessorEditor> ed(inst->createEditorIfNeeded());
+    if (ed) {
+        ed->setBounds(0, 0, 900, 620);
+        auto snap = ed->createComponentSnapshot(ed->getLocalBounds(), true, 1.0f);
+        std::printf("HostedVerify editor=%dx%d snap=%dx%d\n", ed->getWidth(), ed->getHeight(), snap.getWidth(), snap.getHeight());
+        ed.reset();
+    } else {
+        std::printf("HostedVerify FAILED createEditorIfNeeded null!\n");
+        inst->releaseResources();
+        return false;
+    }
+
+    inst->releaseResources();
+    inst.reset();
+    std::printf("HostedVerify PASSED (%s) peak=%.4f state=%zu\n", fmt->getName().toRawUTF8(), pk, state.getSize());
+    return true;
+}
+
+int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI guiInit;
 
     using namespace voxpaint;
@@ -153,6 +218,14 @@ int main(int argc, char**) {
     ed.reset();
     proc2.reset();
     proc.reset();
+
+    if (argc > 2 && std::strcmp(argv[1], "--verify-bundles") == 0) {
+        for (int i = 2; i < argc; ++i) {
+            if (!verifyHostedBundle(juce::File(argv[i])))
+                return 10 + i;
+        }
+    }
+
     std::printf("ALL JUCE CROSS-PLATFORM CHECKS PASSED\n");
     return 0;
 }
