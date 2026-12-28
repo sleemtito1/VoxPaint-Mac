@@ -24,16 +24,28 @@ VoxPaintProcessor::VoxPaintProcessor()
         juce::ParameterID{ "outTrim", 1 }, "Output Trim",
         juce::NormalisableRange<float>(-12.0f, 6.0f, 0.1f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel("dB"));
+    paramPumpDepth = new juce::AudioParameterFloat(
+        juce::ParameterID{ "pumpDepth", 1 }, "Sidechain Pump",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 55.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%"));
+    paramMacroTone = new juce::AudioParameterFloat(
+        juce::ParameterID{ "macroTone", 1 }, "Master Tone",
+        juce::NormalisableRange<float>(-100.0f, 100.0f, 0.5f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%"));
 
     addParameter(paramBypass);
     addParameter(paramWet);
     addParameter(paramDry);
     addParameter(paramTrim);
+    addParameter(paramPumpDepth);
+    addParameter(paramMacroTone);
 
     paramBypass->addListener(this);
     paramWet->addListener(this);
     paramDry->addListener(this);
     paramTrim->addListener(this);
+    paramPumpDepth->addListener(this);
+    paramMacroTone->addListener(this);
 
     engine.prepare(44100.0);
 }
@@ -43,6 +55,8 @@ VoxPaintProcessor::~VoxPaintProcessor() {
     paramWet->removeListener(this);
     paramDry->removeListener(this);
     paramTrim->removeListener(this);
+    paramPumpDepth->removeListener(this);
+    paramMacroTone->removeListener(this);
 }
 
 bool VoxPaintProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
@@ -109,8 +123,10 @@ void VoxPaintProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
             buffer.clear(ch, 0, n);
     } else if (numOut == 1) {
         float* dst = buffer.getWritePointer(0);
-        for (int i = 0; i < n; ++i)
-            dst[i] = 0.5f * (scratchOutL[i] + scratchOutR[i]);
+        for (int i = 0; i < n; ++i) {
+            size_t si = static_cast<size_t>(i);
+            dst[i] = 0.5f * (scratchOutL[si] + scratchOutR[si]);
+        }
     }
 }
 
@@ -121,6 +137,8 @@ void VoxPaintProcessor::parameterValueChanged(int parameterIndex, float) {
         case 1: engine.setMasterWetMix(paramWet->get() / 100.0f); break;
         case 2: engine.setMasterDryGain(paramDry->get() / 100.0f); break;
         case 3: engine.setMasterOutTrimNorm((paramTrim->get() + 12.0f) / 18.0f); break;
+        case 4: engine.setPumpDepth(paramPumpDepth->get() / 100.0f); break;
+        case 5: engine.setMacroTone(paramMacroTone->get() / 100.0f); break;
         default: break;
     }
 }
@@ -134,12 +152,59 @@ void VoxPaintProcessor::setBypassFromUi(bool bypassed) {
     }
 }
 
+void VoxPaintProcessor::setWetMixFromUi(float norm01) {
+    float v = std::clamp(norm01, 0.0f, 1.0f);
+    engine.setMasterWetMix(v);
+    if (paramWet) {
+        paramWet->beginChangeGesture();
+        paramWet->setValueNotifyingHost(v);
+        paramWet->endChangeGesture();
+    }
+}
+
+void VoxPaintProcessor::setOutTrimNormFromUi(float norm01) {
+    float v = std::clamp(norm01, 0.0f, 1.0f);
+    engine.setMasterOutTrimNorm(v);
+    if (paramTrim) {
+        paramTrim->beginChangeGesture();
+        paramTrim->setValueNotifyingHost(v);
+        paramTrim->endChangeGesture();
+    }
+}
+
+void VoxPaintProcessor::setPumpDepthFromUi(float norm01) {
+    float v = std::clamp(norm01, 0.0f, 1.0f);
+    engine.setPumpDepth(v);
+    if (paramPumpDepth) {
+        paramPumpDepth->beginChangeGesture();
+        paramPumpDepth->setValueNotifyingHost(v);
+        paramPumpDepth->endChangeGesture();
+    }
+}
+
+void VoxPaintProcessor::setMacroToneFromUi(float toneNeg1To1) {
+    float v = std::clamp(toneNeg1To1, -1.0f, 1.0f);
+    engine.setMacroTone(v);
+    if (paramMacroTone) {
+        paramMacroTone->beginChangeGesture();
+        paramMacroTone->setValueNotifyingHost(0.5f + 0.5f * v);
+        paramMacroTone->endChangeGesture();
+    }
+}
+
+void VoxPaintProcessor::toggleCompareSlotFromUi() {
+    engine.toggleCompareSlotAB();
+    syncParamsFromEngine();
+}
+
 void VoxPaintProcessor::syncParamsFromEngine() {
     syncingFromState.store(true);
-    if (paramBypass) *paramBypass = engine.isBypassed();
-    if (paramWet)    *paramWet    = engine.getMasterWetMix() * 100.0f;
-    if (paramDry)    *paramDry    = engine.getMasterDryGain() * 100.0f;
-    if (paramTrim)   *paramTrim   = engine.getMasterOutTrimDb();
+    if (paramBypass)    *paramBypass    = engine.isBypassed();
+    if (paramWet)       *paramWet       = engine.getMasterWetMix() * 100.0f;
+    if (paramDry)       *paramDry       = engine.getMasterDryGain() * 100.0f;
+    if (paramTrim)      *paramTrim      = engine.getMasterOutTrimDb();
+    if (paramPumpDepth) *paramPumpDepth = engine.getPumpDepth() * 100.0f;
+    if (paramMacroTone) *paramMacroTone = engine.getMacroTone() * 100.0f;
     syncingFromState.store(false);
 }
 
@@ -152,6 +217,7 @@ void VoxPaintProcessor::getStateInformation(juce::MemoryBlock& destData) {
 void VoxPaintProcessor::setStateInformation(const void* data, int sizeInBytes) {
     if (data && sizeInBytes > 0) {
         engine.deserializeState(static_cast<const uint8_t*>(data), static_cast<size_t>(sizeInBytes));
+        engine.setLiveFxEnabled(false);
         syncParamsFromEngine();
     }
 }

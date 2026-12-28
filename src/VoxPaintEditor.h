@@ -48,6 +48,7 @@ struct PopupItem {
 
 struct PillHit {
     int regionId = -1;
+    bool locked = false;
     RectF rcPill{};
     RectF rcLeftHandle{};
     RectF rcRightHandle{};
@@ -66,7 +67,10 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void parentHierarchyChanged() override;
     void timerCallback() override;
+
+    bool isOsCursorHiddenForBrush() const noexcept { return brushOsCursorHidden; }
 
     bool keyPressed(const juce::KeyPress& key) override;
 
@@ -99,13 +103,33 @@ private:
     bool showHelpModal = false;
     bool showSettingsModal = false;
     bool dragOutTriggered = false;
+    bool brushOsCursorHidden = false;
+#ifdef _WIN32
+    void* attachedPeerHwnd = nullptr;
+#endif
 
-    enum class PopupKind { None = 0, MorePresets, DropA, DropB };
+    enum class PopupKind { None = 0, MorePresets, DropA, DropB, RegionMenu, SwapEffect, GenreStyle, StageMenu };
     PopupKind openPopup = PopupKind::None;
     RectF rcPopupBox{};
     std::string popupTitle;
     std::vector<PopupItem> popupItems;
     int hoverPopupIdx = -1;
+    int contextRegionId = -1;
+    double contextClickSec = 0.0;
+
+    int activeFilter = 0; // 0=All, 1=Fav, 2=Space, 3=Pitch, 4=Time, 5=Mod+
+    std::vector<int> multiSelectedIds;
+    struct CopiedSettings {
+        bool valid = false;
+        int effectId = 0;
+        EffectParams params{};
+        float regionGain = 1.0f;
+        float regionMix = 1.0f;
+        float fadeInMs = 24.0f;
+        float fadeOutMs = 32.0f;
+        bool parallelBypassChain = false;
+        bool killDry = false;
+    } copiedSettings;
 
     float tabScroll = 0.0f;
     float tabTarget = 0.0f;
@@ -117,16 +141,19 @@ private:
     double viewStartSec = 0.0;
     double viewDurSec = 10.0;
 
-    enum class DragMode { None = 0, PaintNew, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, ScrubPlayhead, BpmDrag };
+    enum class DragMode { None = 0, PaintNew, MoveRegion, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, ScrubPlayhead, BpmDrag, MasterWetDrag, MasterOutDrag, MasterToneDrag };
     DragMode dragMode = DragMode::None;
     int dragRegionId = -1;
     int activeKnobSlot = -1;
+    int hoverKnobSlot = -1;
     double dragAnchorSec = 0.0;
     double dragCurSec = 0.0;
     double origStartSec = 0.0;
     double origEndSec = 0.0;
     float origFadeInMs = 24.0f;
     float origFadeOutMs = 32.0f;
+    bool altDragClonePending = false;
+    bool moveUndoPushed = false;
     float knobStartY = 0.0f;
     float knobStartVal = 0.0f;
     double bpmStartVal = 140.0;
@@ -146,13 +173,20 @@ private:
     std::vector<PillHit> pillHits;
     std::vector<std::string> cachedUserPresets;
 
-    RectF rcLogo{}, rcSig{};
+    RectF rcLogo{}, rcSig{}, rcWetPill{}, rcOutPill{}, rcTonePill{};
     RectF rcSnapBtn{}, rcVibeBtn{}, rcBypassBtn{}, rcUndo{}, rcRedo{}, rcClear{}, rcBpm{}, rcHelp{}, rcSettings{};
     RectF rcCapture{}, rcPlay{}, rcDragOut{};
     RectF rcScrollLeft{}, rcScrollRight{}, rcCarousel{};
+    RectF rcFilterBtns[6]{};
     RectF rcTabs[kNumEffects]{};
-    RectF rcStage{}, rcMeterBox{}, rcZoomOut{}, rcZoomIn{}, rcZoomFit{}, rcSurpriseBtn{};
-    RectF rcInspector{}, rcMoreBtn{}, rcHearBtn{}, rcDupBtn{}, rcDelBtn{};
+    RectF rcTabStars[kNumEffects]{};
+    RectF rcCarouselDots[kNumEffects]{};
+    RectF rcStage{}, rcMeterBox{}, rcZoomOut{}, rcZoomIn{}, rcZoomFit{}, rcSurpriseBtn{}, rcPaintAllBtn{};
+    RectF rcInspector{}, rcMoreBtn{}, rcMuteBtn{}, rcLockBtn{}, rcWetBtn{}, rcHearBtn{}, rcDupBtn{}, rcDelBtn{};
+    std::unique_ptr<juce::FileChooser> presetChooser;
+    std::unique_ptr<juce::FileChooser> exportChooser;
+    std::vector<std::pair<double, double>> cachedWordBounds;
+    size_t cachedWordsFrames = 0;
 
     juce::Point<float> toLogical(const juce::MouseEvent& e) const;
     void updateLayout();
@@ -164,9 +198,15 @@ private:
     float secToX(double s) const;
     void selectEffectTab(int idx);
     void updateHoverBtn(float x, float y);
+    bool isOverStageControl(float x, float y) const;
+    bool isBrushStageCursor(float x, float y) const;
+    void updateActiveCursor();
+    void syncWin32CursorSubclass();
+    void clearWin32CursorSubclass();
     void buildPopupItems(PopupKind kind, int eff, const EffectParams& p);
     void applyPopupSelection(int idx);
     void triggerDragOut();
+    void triggerExportToFolder();
 
     void spawnDust(float x, float y, uint32_t rgb, float scale);
     void spawnSplash(float x, float y, uint32_t rgb, float scale, int n);
@@ -180,10 +220,15 @@ private:
     void drawEffectIcon(juce::Graphics& g, int eff, float cx, float cy, float sz, juce::Colour col);
     void drawPaintbrush(juce::Graphics& g, float bx, float by, uint32_t rgb);
     void drawKnob(juce::Graphics& g, const InspectorSlot& slot, uint32_t accentRGB);
+    void drawKnobValuePill(juce::Graphics& g, const InspectorSlot& slot, int eff, uint32_t accentRGB);
     void drawDropdownPill(juce::Graphics& g, const InspectorSlot& slot, uint32_t accentRGB);
     void drawTextFit(juce::Graphics& g, const juce::String& text, const RectF& r, float fontPx,
                      bool bold, juce::Colour col, juce::Justification just = juce::Justification::centred);
 
+    juce::Path buildStereoWavePath(const std::vector<float>& rawPeaksL, const std::vector<float>& rawPeaksR,
+                                   float midY, float maxAmp, float minAmpPx = 1.25f,
+                                   float animTime = 0.0f, float animDepth = 0.0f,
+                                   float playheadFrac = -1.0f, bool isPlaying = false, bool contourLift = true) const;
     juce::Path buildWavePath(const std::vector<float>& rawPeaks, float midY, float maxAmp,
                              float minAmpPx = 1.25f, float animTime = 0.0f, float animDepth = 0.0f,
                              float playheadFrac = -1.0f, bool isPlaying = false, bool contourLift = true) const;

@@ -75,6 +75,12 @@ static bool verifyHostedBundle(const juce::File& bundleFile) {
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI guiInit;
 
+    float snapScale = 1.0f;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--scale") == 0)
+            snapScale = std::clamp(static_cast<float>(std::atof(argv[i + 1])), 1.0f, 4.0f);
+    }
+
     using namespace voxpaint;
     auto proc = std::make_unique<VoxPaintProcessor>();
 
@@ -87,8 +93,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 2. Verify automatable DAW parameters
-    if (proc->getParameters().size() != 4) {
+    // 2. Verify 6 automatable DAW parameters
+    if (proc->getParameters().size() != 6) {
         std::printf("Param count check FAILED: %d\n", proc->getParameters().size());
         return 2;
     }
@@ -97,11 +103,11 @@ int main(int argc, char** argv) {
     auto& eng = proc->getEngine();
     eng.setLoopPlayback(false);
 
-    // 3. Test Capture + Mono->Stereo audio routing + 14 effects
+    // 3. Test Capture + Mono->Stereo audio routing + all 25 effects (~12.7s capture)
     eng.toggleCapture();
     juce::AudioBuffer<float> buf(2, 512);
     juce::MidiBuffer midi;
-    for (int b = 0; b < 688; ++b) { // ~8s at 44.1kHz
+    for (int b = 0; b < 1100; ++b) { // ~12.77s at 44.1kHz
         for (int i = 0; i < 512; ++i) {
             double t = static_cast<double>(b * 512 + i) / 44100.0;
             float s = static_cast<float>(0.24 * std::sin(2.0 * kPi * 220.0 * t));
@@ -119,7 +125,7 @@ int main(int argc, char** argv) {
 
     eng.setPlaying(true);
     float peak = 0.0f;
-    for (int b = 0; b < 80; ++b) {
+    for (int b = 0; b < 1120; ++b) {
         buf.clear();
         proc->processBlock(buf, midi);
         for (int i = 0; i < 512; ++i) {
@@ -129,30 +135,316 @@ int main(int argc, char** argv) {
         }
     }
     eng.setPlaying(false);
-    std::printf("All14Effects peak=%.4f regs=%zu\n", peak, eng.getRegionsSnapshot().size());
-    if (peak < 0.01f) return 4;
+    std::printf("All%dEffects peak=%.4f regs=%zu\n", kNumEffects, peak, eng.getRegionsSnapshot().size());
+    if (peak < 0.01f || eng.getRegionsSnapshot().size() != static_cast<size_t>(kNumEffects)) return 4;
 
-    // 4. Test VP02 State Recall across processor instances
+    // 3b. Test v3.0 Ops (Move, Gain, Mute, Lock, Swap, Split, Copy/Paste, Batch, Scale, Pump, Limiter, Genre, Gate, Duck, MasterUI)
+    {
+        auto snapRegs = eng.getRegionsSnapshot();
+        int orbitId = snapRegs[17].id;
+        int airId   = snapRegs[20].id;
+        int vocId   = snapRegs[21].id;
+        int subId   = snapRegs[24].id;
+        double oldStart = snapRegs[17].startSec;
+        if (!eng.moveRegion(orbitId, oldStart + 0.30, true)) return 40;
+        PaintRegion movedPr;
+        if (!eng.getRegionById(orbitId, movedPr) || std::abs(movedPr.startSec - (oldStart + 0.30)) > 0.01) return 41;
+        eng.setRegionGain(orbitId, 1.35f, true);
+        if (!eng.getRegionById(orbitId, movedPr) || std::abs(movedPr.regionGain - 1.35f) > 0.01f) return 42;
+        if (!eng.setRegionEffect(airId, kSlapback)) return 47;
+        PaintRegion swappedPr;
+        if (!eng.getRegionById(airId, swappedPr) || swappedPr.effectId != kSlapback) return 48;
+
+        // Split Vocoder region at midpoint & Copy/Paste SubDrop settings onto right half
+        PaintRegion vocPr;
+        if (!eng.getRegionById(vocId, vocPr)) return 60;
+        int splitRightId = eng.splitRegionAt(vocId, 0.5 * (vocPr.startSec + vocPr.endSec));
+        if (splitRightId < 0) return 61;
+        PaintRegion subPr;
+        if (!eng.getRegionById(subId, subPr)) return 62;
+        if (!eng.applyCopiedSettings(splitRightId, kShimmer, subPr.params, 1.15f, 18.0f, 28.0f)) return 63;
+        PaintRegion pastedPr;
+        if (!eng.getRegionById(splitRightId, pastedPr) || pastedPr.effectId != kShimmer) return 64;
+
+        // Scale/Key + Pump + Limiter
+        eng.setMusicalKey(7);   // G
+        eng.setMusicalScale(3); // Hijaz
+        eng.setPumpMode(2);     // 1/8
+        eng.setLimiterEnabled(true);
+
+        // Lock protection & Presets keep locked
+        if (!eng.toggleRegionMute(orbitId)) return 43;
+        if (!eng.toggleRegionLock(orbitId)) return 44;
+        if (eng.setRegionEffect(orbitId, kDrive)) return 49;
+        if (eng.splitRegionAt(orbitId, movedPr.startSec + 0.15) >= 0) return 65; // locked must refuse split
+        eng.removeRegionById(orbitId);
+        if (!eng.getRegionById(orbitId, movedPr)) return 45;
+
+        // Batch ops + v3.1 Mix / Parallel on unlocked splitRightId + airId BEFORE applyRandomSongPreset
+        eng.batchMuteRegions({ splitRightId, airId }, true);
+        if (!eng.getRegionById(splitRightId, pastedPr) || !pastedPr.muted) return 66;
+        eng.batchMuteRegions({ splitRightId, airId }, false);
+        eng.setRegionMix(splitRightId, 0.50f, true);
+        if (!eng.getRegionById(splitRightId, pastedPr) || std::abs(pastedPr.regionMix - 0.50f) > 0.01f) return 68;
+        if (!eng.toggleRegionParallelBypass(splitRightId)) return 68;
+
+        eng.setPresetGenre(2); // Pop / R&B
+        eng.applyRandomSongPreset(); // preserves locked orbitId
+        if (!eng.getRegionById(orbitId, movedPr) || !movedPr.locked || !movedPr.muted) return 46;
+        eng.toggleRegionMute(orbitId); // unmute for recall check
+        eng.setAutoDuckAmount(0.90f);
+        eng.setSmartGateAmount(0.55f);
+        eng.setAutoCaptureOnPlay(true);
+        eng.toggleEffectFavorite(kBackverb);
+        eng.toggleEffectFavorite(kVocoder);
+        proc->setWetMixFromUi(0.75f);
+        proc->setOutTrimNormFromUi(0.50f);
+        proc->setPumpDepthFromUi(0.42f);
+        proc->setMacroToneFromUi(0.35f);
+        eng.renderAllLanes();
+        std::printf("V31Ops(Mix/Parallel/Fav/Norm/Factory/Tone/Pump/Live)=OK\n");
+
+        // Test Clip Normalize to -1.0 dBFS (~0.891f)
+        if (!eng.normalizeCapture(0.89125f)) return 69;
+
+        // Test Factory Chain bank (e.g. Cyber Vocoder + Trap Lead Vox)
+        if (!eng.applyFactoryChain(3) || eng.getRegionsSnapshot().empty()) return 70;
+        if (!eng.applyFactoryChain(0) || eng.getRegionsSnapshot().empty()) return 71;
+
+        // 3c. Verify Smart Overlap FX Chaining (Phone -> ThrowVox changes delay tail vs Parallel mode!)
+        auto prevRegs = eng.getRegionsSnapshot();
+        for (const auto& r : prevRegs) if (r.locked) eng.toggleRegionLock(r.id);
+        eng.clearAll(true);
+        eng.addRegion(kPhone, 1.0, 2.2);
+        eng.addRegion(kThrowVox, 1.4, 2.2);
+        eng.setWithSongMode(false);
+        eng.setChainOverlapFx(true);
+        eng.renderAllLanes();
+        eng.setPlayheadSec(2.45); // sample inside ThrowVox echo tail
+        eng.setPlaying(true);
+        juce::AudioBuffer<float> cBuf(2, 512);
+        cBuf.clear();
+        proc->processBlock(cBuf, midi);
+        float chainRms = cBuf.getRMSLevel(0, 0, 512);
+
+        eng.setChainOverlapFx(false);
+        eng.renderAllLanes();
+        eng.setPlayheadSec(2.45);
+        eng.setPlaying(true);
+        cBuf.clear();
+        proc->processBlock(cBuf, midi);
+        float parlRms = cBuf.getRMSLevel(0, 0, 512);
+        eng.setPlaying(false);
+        eng.setChainOverlapFx(true);
+        std::printf("ChainOverlapFX(Phone->ThrowVox) chainTailRms=%.5f parlTailRms=%.5f diff=%.5f OK\n",
+                    chainRms, parlRms, std::abs(chainRms - parlRms));
+        if (chainRms < 0.0005f || std::abs(chainRms - parlRms) < 0.0001f) return 67;
+    }
+
+    // Re-apply specific v3.1 state values before VP06 round-trip check
+    eng.setAutoDuckAmount(0.90f);
+    eng.setSmartGateAmount(0.55f);
+    eng.setPresetGenre(2);
+    eng.setMusicalKey(7);
+    eng.setMusicalScale(3);
+    eng.setPumpMode(2);
+    eng.setLimiterEnabled(true);
+    eng.setAutoCaptureOnPlay(true);
+    eng.setFavMask((1u << kBackverb) | (1u << kVocoder) | (1u << kShimmer));
+    proc->setWetMixFromUi(0.75f);
+    proc->setOutTrimNormFromUi(0.50f);
+    proc->setPumpDepthFromUi(0.42f);
+    proc->setMacroToneFromUi(0.35f);
+    auto testRegList = eng.getRegionsSnapshot();
+    if (!testRegList.empty()) {
+        int lastId = testRegList.back().id;
+        eng.setRegionMix(lastId, 0.45f, true);
+        eng.setRegionParallelBypass(lastId, true, true);
+        eng.setRegionKillDry(lastId, true, true);
+
+        // Verify Kill Dry mutes dry vocal inside region while outside remains audible
+        proc->setWetMixFromUi(0.0f);
+        PaintRegion kPr;
+        if (!eng.getRegionById(lastId, kPr) || !kPr.killDry) return 69;
+        double midT = 0.5 * (kPr.startSec + kPr.endSec);
+        eng.setPlayheadSec(midT);
+        eng.setPlaying(true);
+        buf.clear();
+        proc->processBlock(buf, midi);
+        eng.setPlaying(false);
+        float killDryMag = buf.getMagnitude(0, 0, 512);
+        std::printf("KillDryZeroWetMag=%.5f\n", killDryMag);
+        if (killDryMag > 0.02f) return 70;
+        proc->setWetMixFromUi(0.75f);
+    }
+
+    // Verify WordBounds, Stereo Wet Peaks, and Loop Phrase Audition Span APIs
+    {
+        auto words = eng.getWordBoundsSnapshot();
+        std::printf("WordBounds=%zu\n", words.size());
+        if (words.empty()) return 71;
+
+        int panId = eng.addRegion(kPanning, 1.0, 2.2);
+        if (panId >= 0) {
+            PaintRegion panPr;
+            if (eng.getRegionById(panId, panPr)) {
+                panPr.params.knob1 = 0.95f;
+                panPr.params.level = 0.95f;
+                eng.updateRegionParams(panId, kPanning, panPr.params);
+            }
+            std::vector<float> panL, panR;
+            eng.getStereoWetLanePeaks(kPanning, 0.8, 2.4, 64, panL, panR);
+            float maxLrDiff = 0.0f;
+            for (size_t i = 0; i < panL.size() && i < panR.size(); ++i)
+                maxLrDiff = std::max(maxLrDiff, std::abs(panL[i] - panR[i]));
+            std::printf("StereoPanLRDiff=%.4f\n", maxLrDiff);
+            if (maxLrDiff < 0.02f) return 72;
+
+            eng.auditionRegion(panId, true);
+            double a0 = 0.0, a1 = 0.0;
+            bool aLoop = false;
+            if (!eng.getAuditionSpanSec(a0, a1, aLoop) || !aLoop || std::abs(a0 - 0.65) > 0.02 || std::abs(a1 - 3.10) > 0.02)
+                return 73;
+            eng.stopAudition();
+            if (eng.getAuditionSpanSec(a0, a1, aLoop)) return 74;
+            eng.removeRegionById(panId);
+        }
+
+        // Verify Compare Slot A/B + Arrow Nudge + WetLowCut + ExportMode=2 (WET SUM)
+        size_t regsA = eng.getRegionsSnapshot().size();
+        if (eng.getCompareSlot() != 0) return 75;
+        proc->toggleCompareSlotFromUi();
+        if (eng.getCompareSlot() != 1) return 76;
+        proc->setWetMixFromUi(0.25f);
+        int extraB = eng.addRegion(kBackverb, 0.2, 0.7);
+        if (extraB < 0 || eng.getRegionsSnapshot().size() != regsA + 1) return 77;
+        if (!eng.nudgeSelectedRegions({ extraB }, 0.10)) return 78;
+        PaintRegion nudgedPr;
+        if (!eng.getRegionById(extraB, nudgedPr) || std::abs(nudgedPr.startSec - 0.30) > 0.01) return 79;
+        proc->toggleCompareSlotFromUi();
+        if (eng.getCompareSlot() != 0 || eng.getRegionsSnapshot().size() != regsA || std::abs(eng.getMasterWetMix() - 0.75f) > 0.02f)
+            return 80;
+        std::printf("CompareAB_Nudge=OK(slotA=%zu vs slotB=%zu)\n", regsA, regsA + 1);
+
+        eng.setExportMode(2);
+        eng.setWetLowCut(true);
+        eng.renderAllLanes();
+    }
+
+    // 4. Test VP06 State Recall + Legacy VP02 Backward-Compat + .vxpreset Round-Trip
     juce::MemoryBlock stateBlock;
     proc->getStateInformation(stateBlock);
     auto proc2 = std::make_unique<VoxPaintProcessor>();
     proc2->prepareToPlay(44100.0, 512);
     proc2->setStateInformation(stateBlock.getData(), static_cast<int>(stateBlock.getSize()));
-    if (proc2->getEngine().getRegionsSnapshot().size() != eng.getRegionsSnapshot().size()) {
-        std::printf("StateRecallVP02 FAILED\n");
+    auto recalledRegs = proc2->getEngine().getRegionsSnapshot();
+    if (recalledRegs.size() != eng.getRegionsSnapshot().size()) {
+        std::printf("StateRecallVP06 FAILED (size mismatch %zu vs %zu)\n", recalledRegs.size(), eng.getRegionsSnapshot().size());
         return 5;
     }
-    std::printf("StateRecallVP02 bytes=%zu regs=%zu OK\n", stateBlock.getSize(), proc2->getEngine().getRegionsSnapshot().size());
+    if (std::abs(proc2->getEngine().getAutoDuckAmount() - 0.90f) > 0.02f ||
+        std::abs(proc2->getEngine().getSmartGateAmount() - 0.55f) > 0.02f ||
+        proc2->getEngine().getPresetGenre() != 2 ||
+        proc2->getEngine().getMusicalKey() != 7 ||
+        proc2->getEngine().getMusicalScale() != 3 ||
+        proc2->getEngine().getPumpMode() != 2 ||
+        std::abs(proc2->getEngine().getPumpDepth() - 0.42f) > 0.02f ||
+        std::abs(proc2->getEngine().getMacroTone() - 0.35f) > 0.02f ||
+        !proc2->getEngine().isEffectFavorite(kBackverb) ||
+        !proc2->getEngine().isEffectFavorite(kVocoder) ||
+        recalledRegs.empty() ||
+        std::abs(recalledRegs.back().regionMix - 0.45f) > 0.02f ||
+        !recalledRegs.back().parallelBypassChain ||
+        !recalledRegs.back().killDry ||
+        !proc2->getEngine().isLimiterEnabled() ||
+        !proc2->getEngine().isAutoCaptureOnPlay() ||
+        proc2->getEngine().getExportMode() != 2 ||
+        !proc2->getEngine().isWetLowCut() ||
+        std::abs(proc2->getEngine().getMasterWetMix() - 0.75f) > 0.02f) {
+        std::printf("StateRecallVP06 FAILED (v3.1 flags/scale/mix/parallel/tone mismatch)\n");
+        return 50;
+    }
+    proc->setWetMixFromUi(1.0f);
+    proc->setOutTrimNormFromUi(12.0f / 18.0f);
+    proc->setPumpDepthFromUi(0.55f);
+    proc->setMacroToneFromUi(0.0f);
+    eng.setPresetGenre(0);
+    eng.setSmartGateAmount(0.0f);
+    eng.setPumpMode(0);
+    eng.setMusicalKey(0);
+    eng.setMusicalScale(0);
+    eng.setExportMode(0);
+    eng.setWetLowCut(false);
+    eng.renderAllLanes();
+    {
+        // Verify legacy VP02 binary payload without audio frames loads cleanly
+        std::vector<uint8_t> vp02;
+        auto pushB = [&](const void* p, size_t n) {
+            const uint8_t* b = static_cast<const uint8_t*>(p);
+            vp02.insert(vp02.end(), b, b + n);
+        };
+        uint32_t m2 = 0x56503032u, fl = 0u, nEffOld = 14u, nRegOld = 1u, aEnc = 0u;
+        int32_t i0 = 0, i1 = 1, iNeg = -1;
+        double d140 = 140.0, d441 = 44100.0;
+        float f1 = 1.0f, fTrim = 12.0f / 18.0f;
+        uint64_t u0 = 0;
+        pushB(&m2, 4); pushB(&fl, 4); pushB(&i0, 4); pushB(&i1, 4); pushB(&iNeg, 4);
+        pushB(&d140, 8); pushB(&d441, 8); pushB(&f1, 4); pushB(&f1, 4); pushB(&fTrim, 4);
+        pushB(&nEffOld, 4);
+        for (int e = 0; e < 14; ++e) { EffectParams ep = makeDefaultParams(e); pushB(&ep, sizeof(ep)); }
+        pushB(&nRegOld, 4);
+        DspEngine::DiskRegionV2 rOld{ 77, kHighVox, 0.5, 1.5, makeDefaultParams(kHighVox), 24.0f, 32.0f };
+        pushB(&rOld, sizeof(rOld));
+        pushB(&aEnc, 4); pushB(&u0, 8);
+        auto procLegacy = std::make_unique<VoxPaintProcessor>();
+        procLegacy->prepareToPlay(44100.0, 512);
+        if (!procLegacy->getEngine().deserializeState(vp02.data(), vp02.size()) ||
+            procLegacy->getEngine().getRegionsSnapshot().size() != 1) {
+            std::printf("LegacyVP02Compat FAILED\n");
+            return 51;
+        }
+        auto prFile = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("test_v2_chain.vxpreset");
+        if (!eng.exportChainPresetToFile(prFile.getFullPathName().toStdString(), kOrbit8D)) return 52;
+        if (!procLegacy->getEngine().importUserPresetFile(prFile.getFullPathName().toStdString())) return 53;
+        prFile.deleteFile();
+        std::printf("StateRecallVP06 bytes=%zu + LegacyVP02 + VxPresetImport OK\n", stateBlock.getSize());
+    }
 
-    // 5. Render Editor Snapshot (8s + 60s organized preset layout) to PNG
+    // 5. Render Editor Snapshot (10s Showcase w/ Vocoder/Shimmer/JetSweep/SubDrop + locked + muted) to PNG
     std::unique_ptr<juce::AudioProcessorEditor> ed(proc->createEditor());
     ed->setBounds(0, 0, kUiWidth, kUiHeight);
     ed->resized();
 
     {
+        auto regsNow = eng.getRegionsSnapshot();
+        for (const auto& r : regsNow) {
+            if (r.locked) eng.toggleRegionLock(r.id);
+        }
+        eng.clearAll(true);
         eng.applyRandomSongPreset();
+        int fId = eng.addRegion(kJetSweep, 0.9, 1.9);
+        int hId = eng.addRegion(kPanning, 2.5, 3.8);
+        if (hId >= 0) {
+            PaintRegion hPr;
+            if (eng.getRegionById(hId, hPr)) { hPr.params.knob1 = 0.95f; hPr.params.level = 0.95f; eng.updateRegionParams(hId, kPanning, hPr.params); }
+        }
+        int phId = eng.addRegion(kPhone, 4.2, 5.4);
+        int thId = eng.addRegion(kThrowVox, 4.7, 5.4);
+        int oId = eng.addRegion(kShimmer, 5.9, 7.3);
+        if (fId >= 0) eng.toggleRegionMute(fId);
+        if (oId >= 0) { eng.toggleRegionLock(oId); eng.setRegionParallelBypass(oId, true, true); }
+        if (thId >= 0) {
+            eng.setRegionMix(thId, 0.75f, true);
+            eng.setRegionKillDry(thId, true, true);
+            eng.setSelectedRegionId(thId);
+            eng.auditionRegion(thId, true);
+        }
+        eng.setPumpMode(1);
+        (void)phId;
         if (auto* tm = dynamic_cast<juce::Timer*>(ed.get())) tm->timerCallback();
-        juce::Image snap1 = ed->createComponentSnapshot(ed->getLocalBounds(), true, 1.0f);
+        juce::Image snap1 = ed->createComponentSnapshot(ed->getLocalBounds(), true, snapScale);
+        eng.stopAudition();
+        eng.setPumpMode(0);
         juce::File out1 = juce::File::getCurrentWorkingDirectory().getChildFile("juce_preview_presets.png");
         out1.deleteFile();
         if (auto os = std::unique_ptr<juce::FileOutputStream>(out1.createOutputStream())) {
@@ -161,7 +453,7 @@ int main(int argc, char** argv) {
     }
 
     // 6. Test 60s multi-verse vocal -> organized preset layout check + snapshot
-    eng.clearAll();
+    eng.clearAll(true);
     eng.toggleCapture();
     for (int b = 0; b < (44100 * 60) / 512; ++b) {
         for (int i = 0; i < 512; ++i) {
@@ -182,18 +474,42 @@ int main(int argc, char** argv) {
 
     // Trigger timer callback so view fits 60s track cleanly before snapshot
     if (auto* tm = dynamic_cast<juce::Timer*>(ed.get())) tm->timerCallback();
-    juce::Image snap2 = ed->createComponentSnapshot(ed->getLocalBounds(), true, 1.0f);
+    juce::Image snap2 = ed->createComponentSnapshot(ed->getLocalBounds(), true, snapScale);
     juce::File out2 = juce::File::getCurrentWorkingDirectory().getChildFile("juce_preview_long.png");
     out2.deleteFile();
     if (auto os = std::unique_ptr<juce::FileOutputStream>(out2.createOutputStream())) {
         juce::PNGImageFormat png; png.writeImageToStream(snap2, *os);
     }
 
-    // 7. Test WAV export cross-platform
+    // 7. Test WAV export cross-platform (Stems + WET SUM exportMode=2 + TrimSilence)
     auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("VoxPaint_JUCE_TestOut");
     auto wavs = eng.exportStemsToDir(tempDir.getFullPathName().toStdString());
     if (wavs.empty()) return 7;
-    std::printf("ExportedWavs=%zu first=%s\n", wavs.size(), wavs[0].c_str());
+    eng.setExportMode(2);
+    auto wetSumWavs = eng.exportStemsToDir(tempDir.getFullPathName().toStdString());
+    if (wetSumWavs.size() != 1 || wetSumWavs[0].find("VOXPAINT_WET") == std::string::npos) return 81;
+    eng.setExportMode(0);
+    std::printf("ExportedWavs=%zu WetSum=%s first=%s\n", wavs.size(), wetSumWavs[0].c_str(), wavs[0].c_str());
+
+    // Trim Intro Silence check on 0.5s leading silence + 1.0s vocal tone
+    {
+        eng.clearAll(true);
+        eng.toggleCapture();
+        for (int b = 0; b < (44100 * 3) / 1024; ++b) {
+            for (int i = 0; i < 512; ++i) {
+                float s = (b * 512 + i < 44100 / 2) ? 0.0f : static_cast<float>(0.35 * std::sin(2.0 * kPi * 220.0 * (b * 512 + i) / 44100.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc->processBlock(buf, midi);
+        }
+        eng.toggleCapture();
+        int rTrimId = eng.addRegion(kThrowVox, 0.70, 1.20);
+        double cutSec = eng.trimLeadingSilence();
+        PaintRegion trimmedR;
+        if (cutSec < 0.35 || !eng.getRegionById(rTrimId, trimmedR) || trimmedR.startSec >= 0.35) return 82;
+        std::printf("TrimIntroSilence=%.3fs shiftedStart=%.3fs OK\n", cutSec, trimmedR.startSec);
+    }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check
     eng.setWithSongMode(true);
@@ -219,10 +535,14 @@ int main(int argc, char** argv) {
     proc2.reset();
     proc.reset();
 
-    if (argc > 2 && std::strcmp(argv[1], "--verify-bundles") == 0) {
-        for (int i = 2; i < argc; ++i) {
-            if (!verifyHostedBundle(juce::File(argv[i])))
-                return 10 + i;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--verify-bundles") == 0) {
+            for (int j = i + 1; j < argc; ++j) {
+                if (argv[j][0] == '-') break;
+                if (!verifyHostedBundle(juce::File(argv[j])))
+                    return 10 + j;
+            }
+            break;
         }
     }
 

@@ -201,11 +201,11 @@ public:
                 "Apple Silicon (arm64) + Intel",
                 "VST3 + AudioUnit (Logic Pro)",
                 "Standalone macOS App",
-                "14 Vocal Paint DSP Effects",
-                "Formant WSOLA Pitch & Rise",
-                "Beat Grid Snap & Hotkeys",
-                "Full VP02 Audio Project Recall",
-                "Drag-Out Stems (24B / 32F WAV)"
+                "25 Vocal Paint DSP Effects",
+                "SLOT A/B Compare & WET Only",
+                "Beat Snap, Arrow Nudge & Trim",
+                "Full VP06 Audio Project Recall",
+                "Stems / Mix / WET SUM Export"
             };
             for (int i = 0; i < 8; ++i) {
                 g.setColour(colRGB(0x62C4FF, 0.92f));

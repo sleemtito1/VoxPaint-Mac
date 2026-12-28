@@ -16,6 +16,7 @@ public:
     void releaseResources() override;
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
+    using juce::AudioProcessor::processBlock;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -42,16 +43,23 @@ public:
     void parameterGestureChanged(int, bool) override {}
 
     void setBypassFromUi(bool bypassed);
+    void setWetMixFromUi(float norm01);
+    void setOutTrimNormFromUi(float norm01);
+    void setPumpDepthFromUi(float norm01);
+    void setMacroToneFromUi(float toneNeg1To1);
+    void toggleCompareSlotFromUi();
 
     DspEngine& getEngine() { return engine; }
     const DspEngine& getEngine() const { return engine; }
 
 private:
     DspEngine engine;
-    juce::AudioParameterBool*  paramBypass = nullptr;
-    juce::AudioParameterFloat* paramWet    = nullptr;
-    juce::AudioParameterFloat* paramDry    = nullptr;
-    juce::AudioParameterFloat* paramTrim   = nullptr;
+    juce::AudioParameterBool*  paramBypass    = nullptr;
+    juce::AudioParameterFloat* paramWet       = nullptr;
+    juce::AudioParameterFloat* paramDry       = nullptr;
+    juce::AudioParameterFloat* paramTrim      = nullptr;
+    juce::AudioParameterFloat* paramPumpDepth = nullptr;
+    juce::AudioParameterFloat* paramMacroTone = nullptr;
 
     std::vector<float> scratchInL, scratchInR, scratchOutL, scratchOutR;
     std::atomic<bool> syncingFromState{false};
