@@ -161,11 +161,11 @@ public:
 
         // Vector VoxPaint Pill Logo centered in left hero card
         {
-            float targetH = 38.0f;
+            float targetH = 44.0f;
             float sc = targetH / voxpaint::kLogoVecH;
             float lw = voxpaint::kLogoVecW * sc;
             float lx = rcLeftCard.getCentreX() - lw * 0.5f;
-            float ly = 196.0f;
+            float ly = 194.0f;
             auto xf = juce::AffineTransform::scale(sc).translated(lx, ly);
 
             g.saveState();

@@ -176,7 +176,7 @@ void VoxPaintEditor::updateLayout() {
 
     rcLogo = { 24.0f, 12.0f, 278.0f, 88.0f };
     {
-        float sigY0 = 13.0f + kLogoVecH * (234.0f / kLogoVecW) + 4.0f;
+        float sigY0 = 67.5f;
         rcSig = { 26.0f, sigY0, 202.0f, sigY0 + 18.0f };
     }
 
@@ -1507,10 +1507,10 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
 
     // 1. Logo + Create By Team Audio Wave pill
     {
-        float targetH = rcLogo.h() * 0.62f;
+        float targetH = 54.0f;
         float sc = targetH / kLogoVecH;
         float x0 = rcLogo.left;
-        float y0 = rcLogo.top + 1.0f;
+        float y0 = 10.5f;
         juce::AffineTransform xf = juce::AffineTransform::scale(sc).translated(x0, y0);
 
         g.saveState();
