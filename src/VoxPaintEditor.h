@@ -141,7 +141,7 @@ private:
     double viewStartSec = 0.0;
     double viewDurSec = 10.0;
 
-    enum class DragMode { None = 0, PaintNew, MoveRegion, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, ScrubPlayhead, BpmDrag, MasterWetDrag, MasterOutDrag, MasterToneDrag };
+    enum class DragMode { None = 0, PaintNew, MoveRegion, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, ScrubPlayhead, BpmDrag, MasterWetDrag, MasterOutDrag, MasterToneDrag, PanView, ScrollbarDrag };
     DragMode dragMode = DragMode::None;
     int dragRegionId = -1;
     int activeKnobSlot = -1;
@@ -163,6 +163,7 @@ private:
 
     float hitFlash = 0.0f;
     float hitFlashX = 0.0f;
+    float defaultSavedFlash = 0.0f;
     uint32_t hitFlashCol = 0xA066FF;
 
     std::chrono::steady_clock::time_point lastTick;
@@ -181,7 +182,7 @@ private:
     RectF rcTabs[kNumEffects]{};
     RectF rcTabStars[kNumEffects]{};
     RectF rcCarouselDots[kNumEffects]{};
-    RectF rcStage{}, rcMeterBox{}, rcZoomOut{}, rcZoomIn{}, rcZoomFit{}, rcSurpriseBtn{}, rcPaintAllBtn{};
+    RectF rcStage{}, rcMeterBox{}, rcZoomOut{}, rcZoomIn{}, rcZoomFit{}, rcTimelineScroll{}, rcSurpriseBtn{}, rcPaintAllBtn{};
     RectF rcInspector{}, rcMoreBtn{}, rcMuteBtn{}, rcLockBtn{}, rcWetBtn{}, rcHearBtn{}, rcDupBtn{}, rcDelBtn{};
     std::unique_ptr<juce::FileChooser> presetChooser;
     std::unique_ptr<juce::FileChooser> exportChooser;

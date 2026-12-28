@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 
 static bool verifyHostedBundle(const juce::File& bundleFile) {
@@ -509,6 +510,74 @@ int main(int argc, char** argv) {
         PaintRegion trimmedR;
         if (cutSec < 0.35 || !eng.getRegionById(rTrimId, trimmedR) || trimmedR.startSec >= 0.35) return 82;
         std::printf("TrimIntroSilence=%.3fs shiftedStart=%.3fs OK\n", cutSec, trimmedR.startSec);
+
+        // 7b. Dynamic Tail Length + Async Worker Render + Clickless 10ms Live Bypass Ramp + User Defaults
+        double tailActive = eng.getTailLengthSeconds();
+        if (tailActive < 2.5 || std::abs(proc->getTailLengthSeconds() - tailActive) > 1e-6) return 83;
+        eng.toggleRegionMute(rTrimId);
+        double tailMuted = eng.getTailLengthSeconds();
+        if (tailMuted > 0.001) return 84;
+        eng.toggleRegionMute(rTrimId);
+
+        uint64_t genBefore = eng.getCompletedRenderGen();
+        EffectParams ap = eng.getActiveParams(rTrimId, kThrowVox);
+        ap.knob1 = 0.85f;
+        eng.updateRegionParams(rTrimId, kThrowVox, ap, true);
+        if (!eng.waitForAsyncRender(2000) || eng.getCompletedRenderGen() <= genBefore) return 85;
+
+        // Live 10ms crossfade bypass ramp check while playing
+        eng.addRegion(kPhone, trimmedR.startSec, trimmedR.endSec);
+        eng.setWithSongMode(true);
+        eng.setPlaying(true);
+        eng.setPlayheadSec(trimmedR.startSec + 0.12);
+        buf.clear();
+        proc->processBlock(buf, midi);
+        float preBypassPeak = buf.getMagnitude(0, 0, 512);
+        proc->setBypassFromUi(true);
+        juce::AudioBuffer<float> rampHead(2, 128);
+        rampHead.clear();
+        proc->processBlock(rampHead, midi);
+        float midRampPeak = rampHead.getMagnitude(0, 0, 64);
+        for (int s = 0; s < 6; ++s) { buf.clear(); proc->processBlock(buf, midi); }
+        float postRampPeak = buf.getMagnitude(0, 0, 512);
+        eng.setPlaying(false);
+        buf.clear();
+        proc->processBlock(buf, midi);
+        proc->setBypassFromUi(false);
+        if (preBypassPeak < 0.01f || midRampPeak < 0.0005f || postRampPeak > 1e-4f) {
+            std::printf("BypassRampFAIL pre=%.5f mid=%.5f post=%.5f\n", preBypassPeak, midRampPeak, postRampPeak);
+            return 86;
+        }
+
+        // User Defaults (.vpd) round-trip check
+        if (eng.getUserDefaultsPath().empty()) return 87;
+        auto& eng2 = proc2->getEngine();
+        auto defFile = tempDir.getChildFile("test_defaults.vpd");
+        defFile.deleteFile();
+        std::filesystem::path defPath(defFile.getFullPathName().toStdString());
+        eng2.setExportMode(2);
+        eng2.setWetLowCut(true);
+        eng2.setAutoDuckAmount(0.65f);
+        eng2.setPumpMode(3);
+        bool origFav0 = eng2.isEffectFavorite(kBackverb);
+        if (!origFav0) eng2.toggleEffectFavorite(kBackverb);
+        eng2.setMasterWetMix(0.72f);
+        if (!eng2.saveUserDefaultsToPath(defPath)) return 88;
+        eng2.setExportMode(0);
+        eng2.setWetLowCut(false);
+        eng2.setAutoDuckAmount(0.0f);
+        eng2.setPumpMode(0);
+        eng2.toggleEffectFavorite(kBackverb);
+        eng2.setMasterWetMix(0.33f);
+        if (!eng2.loadUserDefaultsFromPath(defPath)) return 89;
+        if (eng2.getExportMode() != 2 || !eng2.isWetLowCut() ||
+            std::abs(eng2.getAutoDuckAmount() - 0.65f) > 0.01f ||
+            eng2.getPumpMode() != 3 || !eng2.isEffectFavorite(kBackverb) ||
+            std::abs(eng2.getMasterWetMix() - 0.72f) > 0.01f) return 90;
+        defFile.deleteFile();
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f UserDefaults=OK\n",
+                    static_cast<unsigned long long>(eng.getCompletedRenderGen()),
+                    tailActive, tailMuted, midRampPeak, postRampPeak);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

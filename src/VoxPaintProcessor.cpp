@@ -48,6 +48,8 @@ VoxPaintProcessor::VoxPaintProcessor()
     paramMacroTone->addListener(this);
 
     engine.prepare(44100.0);
+    engine.loadUserDefaults();
+    syncParamsFromEngine();
 }
 
 VoxPaintProcessor::~VoxPaintProcessor() {
