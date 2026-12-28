@@ -211,6 +211,7 @@ private:
     void triggerDragOut(bool singlePhrase = false);
     void triggerExportToFolder();
     void triggerExportPhraseWav(int regionId);
+    void triggerLoadVocalTakeKeepFx();
     void resetInspectorKnobSlot(int slotId);
 
     void spawnDust(float x, float y, uint32_t rgb, float scale);

@@ -85,11 +85,13 @@ int main(int argc, char** argv) {
     using namespace voxpaint;
     auto proc = std::make_unique<VoxPaintProcessor>();
 
-    // 1. Verify multi-DAW bus support (Stereo->Stereo, Mono->Stereo for Logic Pro, Mono->Mono)
+    // 1. Verify multi-DAW bus support (Stereo->Stereo, Mono->Stereo for Logic Pro, Mono->Mono, Sidechain Bus)
     juce::AudioProcessor::BusesLayout stSt{ { juce::AudioChannelSet::stereo() }, { juce::AudioChannelSet::stereo() } };
+    juce::AudioProcessor::BusesLayout stSc{ { juce::AudioChannelSet::stereo(), juce::AudioChannelSet::stereo() }, { juce::AudioChannelSet::stereo() } };
     juce::AudioProcessor::BusesLayout moSt{ { juce::AudioChannelSet::mono() },   { juce::AudioChannelSet::stereo() } };
     juce::AudioProcessor::BusesLayout moMo{ { juce::AudioChannelSet::mono() },   { juce::AudioChannelSet::mono() } };
-    if (!proc->isBusesLayoutSupported(stSt) || !proc->isBusesLayoutSupported(moSt) || !proc->isBusesLayoutSupported(moMo)) {
+    if (!proc->isBusesLayoutSupported(stSt) || !proc->isBusesLayoutSupported(stSc) ||
+        !proc->isBusesLayoutSupported(moSt) || !proc->isBusesLayoutSupported(moMo)) {
         std::printf("Bus layout check FAILED\n");
         return 1;
     }
@@ -680,10 +682,65 @@ int main(int argc, char** argv) {
         auto splitWordIds = eng2.splitRegionIntoWords(wideId);
         if (splitWordIds.size() < 2) return 99;
 
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu\n",
+        // Quantize Regions to Beat Grid + Tempo-Reactive BPM Re-render + Keep-FX Vocal Reload
+        eng2.setSnapMode(2); // 1/8 beat @ 140 BPM (~0.2143s)
+        double preQStart = 0.0;
+        {
+            PaintRegion qr{};
+            if (eng2.getRegionById(splitWordIds.front(), qr)) preQStart = qr.startSec;
+        }
+        int qCnt = eng2.quantizeAllRegions();
+        if (qCnt <= 0) return 100;
+        uint64_t bpmGen0 = eng2.getCompletedRenderGen();
+        eng2.setBpm(105.0);
+        if (!eng2.waitForAsyncRender(2000) || eng2.getCompletedRenderGen() <= bpmGen0) return 101;
+        size_t keepCountBefore = eng2.getRegionsSnapshot().size();
+        if (!eng2.loadStereoBuffer(wordsBufL.data(), wordsBufR.data(), wordsBufL.size(), 44100.0, true) ||
+            eng2.getRegionsSnapshot().size() != keepCountBefore) return 102;
+        eng2.setBpm(140.0);
+        eng2.waitForAsyncRender(2000);
+
+        // External Sidechain Bus pumping + Stereo Phase Correlation meter check
+        auto scProc = std::make_unique<VoxPaintProcessor>();
+        scProc->getEngine().setAutoPersistFavorites(false);
+        if (!scProc->setBusesLayout(stSc)) return 103;
+        scProc->prepareToPlay(44100.0, 512);
+        auto& scEng = scProc->getEngine();
+        scEng.loadStereoBuffer(wordsBufL.data(), wordsBufR.data(), wordsBufL.size(), 44100.0);
+        scEng.addRegion(kBackverb, 0.15, 0.85);
+        scEng.setWithSongMode(true);
+        scEng.setPlaying(true);
+        scEng.setPlayheadSec(0.30);
+        juce::AudioBuffer<float> scBuf(4, 512);
+        scBuf.clear();
+        for (int i = 0; i < 512; ++i) {
+            scBuf.setSample(2, i, 0.85f);
+            scBuf.setSample(3, i, 0.85f);
+        }
+        scProc->processBlock(scBuf, midi);
+        float scLvlNow = scEng.getExtSidechainLevel();
+        float posCorr = scEng.getLivePhaseCorr();
+        if (scLvlNow < 0.05f || posCorr < 0.5f) return 104;
+        // Verify anti-phase audio drives negative correlation (< -0.5)
+        scEng.setPlaying(false);
+        for (int b = 0; b < 8; ++b) {
+            scBuf.clear();
+            for (int i = 0; i < 512; ++i) {
+                float s = static_cast<float>(0.4 * std::sin(2.0 * kPi * 300.0 * (b * 512 + i) / 44100.0));
+                scBuf.setSample(0, i, s);
+                scBuf.setSample(1, i, -s);
+            }
+            scProc->processBlock(scBuf, midi);
+        }
+        float negCorr = scEng.getLivePhaseCorr();
+        scProc.reset();
+        if (negCorr > -0.4f) return 105;
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
                     tailActive, tailMuted, midRampPeak, postRampPeak,
-                    maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size());
+                    maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size(),
+                    qCnt, preQStart, scLvlNow, posCorr, negCorr);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

@@ -8,8 +8,9 @@ namespace voxpaint {
 
 VoxPaintProcessor::VoxPaintProcessor()
     : juce::AudioProcessor(BusesProperties()
-          .withInput("Input",  juce::AudioChannelSet::stereo(), true)
-          .withOutput("Output", juce::AudioChannelSet::stereo(), true)) {
+          .withInput("Input",     juce::AudioChannelSet::stereo(), true)
+          .withOutput("Output",   juce::AudioChannelSet::stereo(), true)
+          .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)) {
     paramBypass = new juce::AudioParameterBool(
         juce::ParameterID{ "bypass", 1 }, "Bypass", false);
     paramWet = new juce::AudioParameterFloat(
@@ -78,6 +79,11 @@ bool VoxPaintProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
         return false;
     if (mainIn == juce::AudioChannelSet::stereo() && mainOut == juce::AudioChannelSet::mono())
         return false;
+    if (layouts.inputBuses.size() > 1) {
+        const auto& scIn = layouts.getChannelSet(true, 1);
+        if (!scIn.isDisabled() && scIn != juce::AudioChannelSet::stereo() && scIn != juce::AudioChannelSet::mono())
+            return false;
+    }
     return true;
 }
 
@@ -88,6 +94,8 @@ void VoxPaintProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     scratchInR.assign(sz, 0.0f);
     scratchOutL.assign(sz, 0.0f);
     scratchOutR.assign(sz, 0.0f);
+    scratchScL.assign(sz, 0.0f);
+    scratchScR.assign(sz, 0.0f);
 }
 
 void VoxPaintProcessor::releaseResources() {}
@@ -114,25 +122,44 @@ void VoxPaintProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         scratchInR.resize(sz);
         scratchOutL.resize(sz);
         scratchOutR.resize(sz);
+        scratchScL.resize(sz);
+        scratchScR.resize(sz);
     }
 
-    const int numIn = getTotalNumInputChannels();
-    const int numOut = getTotalNumOutputChannels();
-    const float* in0 = buffer.getReadPointer(0);
-    const float* in1 = (numIn >= 2) ? buffer.getReadPointer(1) : in0;
+    auto inBus  = getBusBuffer(buffer, true, 0);
+    auto outBus = getBusBuffer(buffer, false, 0);
+    const int numIn  = inBus.getNumChannels();
+    const int numOut = outBus.getNumChannels();
+    if (numIn <= 0 || numOut <= 0) return;
+    const float* in0 = inBus.getReadPointer(0);
+    const float* in1 = (numIn >= 2) ? inBus.getReadPointer(1) : in0;
 
     std::memcpy(scratchInL.data(), in0, static_cast<size_t>(n) * sizeof(float));
     std::memcpy(scratchInR.data(), in1, static_cast<size_t>(n) * sizeof(float));
 
-    engine.processAudio(scratchInL.data(), scratchInR.data(), scratchOutL.data(), scratchOutR.data(), n);
+    const float* scL = nullptr;
+    const float* scR = nullptr;
+    if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled()) {
+        auto scBuf = getBusBuffer(buffer, true, 1);
+        if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() >= n) {
+            const float* s0 = scBuf.getReadPointer(0);
+            const float* s1 = (scBuf.getNumChannels() >= 2) ? scBuf.getReadPointer(1) : s0;
+            std::memcpy(scratchScL.data(), s0, static_cast<size_t>(n) * sizeof(float));
+            std::memcpy(scratchScR.data(), s1, static_cast<size_t>(n) * sizeof(float));
+            scL = scratchScL.data();
+            scR = scratchScR.data();
+        }
+    }
+
+    engine.processAudio(scratchInL.data(), scratchInR.data(), scratchOutL.data(), scratchOutR.data(), n, scL, scR);
 
     if (numOut >= 2) {
-        std::memcpy(buffer.getWritePointer(0), scratchOutL.data(), static_cast<size_t>(n) * sizeof(float));
-        std::memcpy(buffer.getWritePointer(1), scratchOutR.data(), static_cast<size_t>(n) * sizeof(float));
-        for (int ch = 2; ch < buffer.getNumChannels(); ++ch)
-            buffer.clear(ch, 0, n);
+        std::memcpy(outBus.getWritePointer(0), scratchOutL.data(), static_cast<size_t>(n) * sizeof(float));
+        std::memcpy(outBus.getWritePointer(1), scratchOutR.data(), static_cast<size_t>(n) * sizeof(float));
+        for (int ch = 2; ch < outBus.getNumChannels(); ++ch)
+            outBus.clear(ch, 0, n);
     } else if (numOut == 1) {
-        float* dst = buffer.getWritePointer(0);
+        float* dst = outBus.getWritePointer(0);
         for (int i = 0; i < n; ++i) {
             size_t si = static_cast<size_t>(i);
             dst[i] = 0.5f * (scratchOutL[si] + scratchOutR[si]);

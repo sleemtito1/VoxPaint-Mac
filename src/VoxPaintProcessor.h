@@ -63,7 +63,7 @@ private:
     juce::AudioParameterFloat* paramMacroTone = nullptr;
     juce::AudioParameterFloat* paramWetWidth  = nullptr;
 
-    std::vector<float> scratchInL, scratchInR, scratchOutL, scratchOutR;
+    std::vector<float> scratchInL, scratchInR, scratchOutL, scratchOutR, scratchScL, scratchScR;
     std::atomic<bool> syncingFromState{false};
     int currentProgram = 0;
 

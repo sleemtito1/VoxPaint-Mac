@@ -799,8 +799,55 @@ public:
         }
     }
 
-    void setBpm(double newBpm) { bpm.store(std::clamp(newBpm, 40.0, 240.0)); }
+    void setBpm(double newBpm) {
+        double clamped = std::clamp(newBpm, 40.0, 240.0);
+        double prev = bpm.exchange(clamped);
+        if (std::abs(clamped - prev) > 0.15 && capturedFrames.load() > 0) {
+            pendingBpmRender.store(false);
+            requestAsyncRender();
+        }
+    }
     double getBpm() const { return bpm.load(); }
+
+    bool consumePendingBpmRender() {
+        if (pendingBpmRender.exchange(false)) {
+            if (capturedFrames.load() > 0) requestAsyncRender();
+            return true;
+        }
+        return false;
+    }
+
+    float getExtSidechainLevel() const { return extScLevel.load(); }
+    float getLivePhaseCorr() const { return livePhaseCorr.load(); }
+
+    int quantizeAllRegions() {
+        WinLockGuard lock(dataMutex);
+        if (regions.empty()) return 0;
+        double maxDur = std::max(0.2, static_cast<double>(capturedFrames.load()) / std::max(1.0, sampleRate));
+        int sn = snapMode.load();
+        double div = (sn > 0) ? snapDivisorForMode(sn) : 2.0; // default 1/8 beat if Snap=OFF
+        double stepSec = (60.0 / std::max(40.0, bpm.load())) / std::max(0.25, div);
+        double minLen = std::max(0.05, stepSec * 0.5);
+        std::vector<PaintRegion> cand = regions;
+        int movedCount = 0;
+        for (auto& r : cand) {
+            if (r.locked) continue;
+            double ns = std::clamp(std::round(r.startSec / stepSec) * stepSec, 0.0, std::max(0.0, maxDur - minLen));
+            double ne = std::clamp(std::round(r.endSec / stepSec) * stepSec, ns + minLen, maxDur);
+            if (std::abs(ns - r.startSec) > 1e-4 || std::abs(ne - r.endSec) > 1e-4) {
+                r.startSec = ns;
+                r.endSec = ne;
+                ++movedCount;
+            }
+        }
+        if (movedCount > 0) {
+            undoStack.push_back(regions);
+            redoStack.clear();
+            regions = std::move(cand);
+            renderAllLanesLocked();
+        }
+        return movedCount;
+    }
 
     void setHostSyncBpm(bool s) { syncHostBpm.store(s); }
     bool isHostSyncBpm() const { return syncHostBpm.load(); }
@@ -1104,7 +1151,10 @@ public:
     void updateHostContext(double hostBpm, bool hasBpm, double projectTimeMusic, bool hasTimeMusic, bool hostPlaying) {
         bool prevHost = lastHostPlaying.load();
         if (syncHostBpm.load() && hasBpm && hostBpm >= 40.0 && hostBpm <= 240.0) {
-            bpm.store(hostBpm);
+            double prevB = bpm.exchange(hostBpm);
+            if (std::abs(hostBpm - prevB) > 0.15 && capturedFrames.load() > 0) {
+                pendingBpmRender.store(true);
+            }
         }
         if (hasTimeMusic && projectTimeMusic >= 0.0) {
             lastHostMusic.store(projectTimeMusic);
@@ -1610,17 +1660,32 @@ public:
         liveScopePos.store((sp + 1) % kLiveScopeBins);
     }
 
-    void processAudio(const float* inL, const float* inR, float* outL, float* outR, int numSamples) {
+    void processAudio(const float* inL, const float* inR, float* outL, float* outR, int numSamples,
+                      const float* scL = nullptr, const float* scR = nullptr) {
         if (numSamples <= 0 || !inL || !outL || !outR) return;
         const float* srcR = inR ? inR : inL;
+        const float* srcScR = (scL && scR) ? scR : scL;
         float wetScale = masterWetMix.load();
         float dryScale = masterDryGain.load();
         float outTrim  = getMasterOutTrimLin();
         float toneVal  = macroTone.load();
         float wWidth   = wetWidth.load();
+        float scDepth  = std::clamp(pumpDepth.load() * 1.15f, 0.20f, 0.92f);
+        float scAtt = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.002 * sampleRate)));
+        float scRel = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.140 * sampleRate)));
+        auto nextSidechainDuck = [&](int idx) -> float {
+            if (!scL) { extScEnv *= scRel; return 1.0f; }
+            float v = std::max(std::abs(scL[idx]), std::abs(srcScR[idx]));
+            extScEnv = (v > extScEnv) ? (scAtt * extScEnv + (1.0f - scAtt) * v)
+                                      : (scRel * extScEnv + (1.0f - scRel) * v);
+            if (extScEnv <= 0.003f) return 1.0f;
+            float envNorm = std::clamp((extScEnv - 0.003f) * 3.2f, 0.0f, 1.0f);
+            return 1.0f - envNorm * scDepth;
+        };
 
         auto finishMeters = [&](float preClipMax) {
-            double sL = 0.0, sR = 0.0;
+            extScLevel.store(scL ? extScEnv : 0.0f);
+            double sL = 0.0, sR = 0.0, dotLR = 0.0;
             float pL = 0.0f, pR = 0.0f;
             for (int i = 0; i < numSamples; ++i) {
                 float al = std::abs(outL[i]), ar = std::abs(outR[i]);
@@ -1628,6 +1693,7 @@ public:
                 if (ar > pR) pR = ar;
                 sL += outL[i] * outL[i];
                 sR += outR[i] * outR[i];
+                dotLR += static_cast<double>(outL[i]) * static_cast<double>(outR[i]);
             }
             float rL = static_cast<float>(std::sqrt(sL / numSamples));
             float rR = static_cast<float>(std::sqrt(sR / numSamples));
@@ -1637,6 +1703,10 @@ public:
             float opL = livePeakL.load(), opR = livePeakR.load();
             livePeakL.store(pL > opL ? pL : (opL * 0.94f + pL * 0.06f));
             livePeakR.store(pR > opR ? pR : (opR * 0.94f + pR * 0.06f));
+            double corrDen = std::sqrt(sL * sR);
+            float rawCorr = (corrDen > 1e-6) ? static_cast<float>(std::clamp(dotLR / corrDen, -1.0, 1.0)) : 1.0f;
+            float prevC = livePhaseCorr.load();
+            livePhaseCorr.store(prevC * 0.78f + rawCorr * 0.22f);
             if (preClipMax >= 0.995f) {
                 clipHoldCount.store(90);
             } else {
@@ -1711,12 +1781,14 @@ public:
                 float l = capL[pos] * muteGain * dryScale;
                 float r = capR[pos] * muteGain * dryScale;
                 if (lock.owns_lock() && eff >= 0 && eff < kNumEffects && pos < laneL[eff].size()) {
-                    float pg = pumpGainForFrame(pos);
+                    float pg = pumpGainForFrame(pos) * nextSidechainDuck(i);
                     float awL = laneL[eff][pos] * pg;
                     float awR = laneR[eff][pos] * pg;
                     applyWetStereoWidth(awL, awR, wWidth);
                     l += awL * wetScale * slotXfade;
                     r += awR * wetScale * slotXfade;
+                } else {
+                    (void)nextSidechainDuck(i);
                 }
                 l *= outTrim; r *= outTrim;
                 applyMacroToneSample(l, r, toneVal,
@@ -1783,7 +1855,7 @@ public:
                 float dryR = withSong ? (srcR[i] * muteGain * dryScale) : (capR[pos] * muteGain * dryScale);
                 float wL = 0.0f, wR = 0.0f;
                 if (lock.owns_lock()) {
-                    float pg = pumpGainForFrame(pos);
+                    float pg = pumpGainForFrame(pos) * nextSidechainDuck(i);
                     for (int e = 0; e < kNumEffects; ++e) {
                         if (solo >= 0 && solo != e) continue;
                         if (pos < laneL[e].size()) {
@@ -1792,6 +1864,8 @@ public:
                         }
                     }
                     applyWetStereoWidth(wL, wR, wWidth);
+                } else {
+                    (void)nextSidechainDuck(i);
                 }
                 float l = (dryL + wL * wetScale * slotXfade) * outTrim;
                 float r = (dryR + wR * wetScale * slotXfade) * outTrim;
@@ -1834,7 +1908,7 @@ public:
                 if (bypassEnv < 0.9999f && lock.owns_lock() && pos < total) {
                     float mg = (pos < dryMuteGain.size()) ? dryMuteGain[pos] : 1.0f;
                     l *= mg * dryScale; r *= mg * dryScale;
-                    float pg = pumpGainForFrame(pos);
+                    float pg = pumpGainForFrame(pos) * nextSidechainDuck(i);
                     float wL = 0.0f, wR = 0.0f;
                     for (int e = 0; e < kNumEffects; ++e) {
                         if (pos < laneL[e].size()) { wL += laneL[e][pos] * pg; wR += laneR[e][pos] * pg; }
@@ -2666,7 +2740,7 @@ public:
         renderAllLanesLocked();
     }
 
-    bool loadStereoBuffer(const float* srcL, const float* srcR, size_t srcFrames, double sr) {
+    bool loadStereoBuffer(const float* srcL, const float* srcR, size_t srcFrames, double sr, bool keepRegions = false) {
         if (!srcL || !srcR || srcFrames == 0 || sr < 8000.0) return false;
         WinLockGuard lock(dataMutex);
         if (capL.empty()) prepare(sampleRate);
@@ -2685,10 +2759,22 @@ public:
         capturing.store(false);
         playing.store(false);
         auditioning.store(false);
-        regions.clear();
-        undoStack.clear();
-        redoStack.clear();
-        selectedRegionId.store(-1);
+        double newDur = static_cast<double>(dstFrames) / std::max(1.0, sampleRate);
+        if (keepRegions) {
+            undoStack.push_back(regions);
+            redoStack.clear();
+            regions.erase(std::remove_if(regions.begin(), regions.end(), [&](PaintRegion& r) {
+                if (r.startSec >= newDur - 0.05) return true;
+                r.endSec = std::min(r.endSec, newDur);
+                return r.endSec <= r.startSec + 0.03;
+            }), regions.end());
+            if (regions.empty()) selectedRegionId.store(-1);
+        } else {
+            regions.clear();
+            undoStack.clear();
+            redoStack.clear();
+            selectedRegionId.store(-1);
+        }
         capturedFrames.store(dstFrames);
         playhead.store(0);
         rebuildDryOverviewLocked();
@@ -2696,7 +2782,7 @@ public:
         return dstFrames > 0;
     }
 
-    bool loadWavFile(const std::string& path) {
+    bool loadWavFile(const std::string& path, bool keepRegions = false) {
         std::ifstream ifs(pathFromUtf8(path), std::ios::binary | std::ios::ate);
         if (!ifs) return false;
         std::streamoff fsz = ifs.tellg();
@@ -2752,7 +2838,7 @@ public:
             if (channels == 1) r = l;
             tmpL[i] = l; tmpR[i] = r;
         }
-        return loadStereoBuffer(tmpL.data(), tmpR.data(), srcFrames, static_cast<double>(sr));
+        return loadStereoBuffer(tmpL.data(), tmpR.data(), srcFrames, static_cast<double>(sr), keepRegions);
     }
 
     std::vector<std::string> exportStemsToDir(const std::string& dir) {
@@ -3099,7 +3185,7 @@ public:
             double b = 140.0;
             uint32_t count = 0;
             if (!readBytes(&b, 8) || !readBytes(&count, 4)) return false;
-            setBpm(b);
+            bpm.store(std::clamp(b, 40.0, 240.0));
             WinLockGuard lock(dataMutex);
             regions.clear();
             undoStack.clear();
@@ -3252,7 +3338,7 @@ public:
             }
         }
 
-        setBpm(b);
+        bpm.store(std::clamp(b, 40.0, 240.0));
         syncHostBpm.store((flags & (1u << 0)) != 0);
         loopPlayback.store((flags & (1u << 1)) != 0);
         withSongMode.store((flags & (1u << 2)) != 0);
@@ -3789,6 +3875,10 @@ private:
     }
     EffectParams liveDefaultParams[kNumEffects];
     std::atomic<float> liveGrDb{0.0f};
+    std::atomic<float> livePhaseCorr{1.0f};
+    std::atomic<float> extScLevel{0.0f};
+    float extScEnv = 0.0f;
+    std::atomic<bool> pendingBpmRender{false};
     struct CompareSlot {
         bool populated = false;
         std::vector<PaintRegion> regs;

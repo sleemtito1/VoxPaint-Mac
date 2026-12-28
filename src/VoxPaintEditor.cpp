@@ -149,6 +149,7 @@ void VoxPaintEditor::timerCallback() {
     if (defaultSavedFlash > 0.0f) defaultSavedFlash = std::max(0.0f, defaultSavedFlash - dtSec);
 
     if (engine) {
+        engine->consumePendingBpmRender();
         if (engine->consumePendingFinalizeCapture()) {
             viewStartSec = 0.0;
             viewDurSec = std::max(2.0, engine->getCaptureSeconds());
@@ -252,7 +253,7 @@ void VoxPaintEditor::updateLayout() {
     }
 
     rcStage    = { 24.0f, 166.0f, w - 24.0f, h - 146.0f };
-    rcMeterBox = { rcStage.right - 134.0f, rcStage.top + 5.0f, rcStage.right - 12.0f, rcStage.top + 22.0f };
+    rcMeterBox = { rcStage.right - 180.0f, rcStage.top + 5.0f, rcStage.right - 12.0f, rcStage.top + 22.0f };
     float zy = rcStage.bottom - 38.0f;
     rcZoomFit = { rcStage.right - 38.0f, zy, rcStage.right - 12.0f, zy + 26.0f };
     rcZoomIn  = { rcStage.right - 68.0f, zy, rcStage.right - 42.0f, zy + 26.0f };
@@ -1958,14 +1959,16 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         float animDepth = (engine->isPlaying() || capNow) ? std::clamp(0.145f + rmsLive * 0.22f, 0.14f, 0.28f) : 0.088f;
         float phFracNow = (viewDurSec > 0.01) ? static_cast<float>((phSecNow - viewStartSec) / viewDurSec) : -1.0f;
 
-        // Live Stereo Meter + Limiter GR + CLIP
+        // Live Stereo Meter + Phase Correlation + Limiter GR / Sidechain + CLIP
         {
-            float mX = rcMeterBox.left, mY = rcMeterBox.top + 2.0f, mW = 46.0f;
+            float mX = rcMeterBox.left, mY = rcMeterBox.top + 2.0f, mW = 42.0f;
             float pkL = std::clamp(engine->getLivePeakL(), 0.0f, 1.0f);
             float pkR = std::clamp(engine->getLivePeakR(), 0.0f, 1.0f);
             float lNorm = std::clamp(engine->getLiveRmsL() * 2.8f, 0.0f, 1.0f);
             float rNorm = std::clamp(engine->getLiveRmsR() * 2.8f, 0.0f, 1.0f);
             float grNorm = std::clamp(engine->getLiveGrDb() / 8.0f, 0.0f, 1.0f);
+            float scLvl = engine->getExtSidechainLevel();
+            float corr = std::clamp(engine->getLivePhaseCorr(), -1.0f, 1.0f);
             bool clipped = engine->isClipped();
 
             g.setColour(colF(0.12f, 0.09f, 0.22f, 0.85f));
@@ -1983,17 +1986,36 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             if (pkL > 0.03f) g.drawLine(mX + mW * pkL, mY, mX + mW * pkL, mY + 4.5f, 1.5f);
             if (pkR > 0.03f) g.drawLine(mX + mW * pkR, mY + 6.5f, mX + mW * pkR, mY + 11.0f, 1.5f);
 
-            // Limiter GR Mini Badge
-            RectF rcGr{ mX + mW + 5.0f, mY - 1.0f, mX + mW + 31.0f, mY + 12.0f };
-            bool limOn = engine->isLimiterEnabled();
+            // Stereo Phase Correlation Bar (-1 Red .. 0 Amber .. +1 Mint)
+            RectF rcPhi{ mX + mW + 5.0f, mY - 1.0f, mX + mW + 46.0f, mY + 12.0f };
             g.setColour(colF(0.11f, 0.08f, 0.20f, 0.86f));
+            g.fillRoundedRectangle(rcPhi.j(), 4.0f);
+            float midPhi = rcPhi.cx();
+            g.setColour(colF(0.45f, 0.42f, 0.62f, 0.45f));
+            g.drawLine(midPhi, rcPhi.top + 2.0f, midPhi, rcPhi.bottom - 2.0f, 1.0f);
+            float needleX = rcPhi.left + 3.0f + (corr * 0.5f + 0.5f) * (rcPhi.w() - 6.0f);
+            uint32_t phiCol = (corr < 0.0f) ? 0xFF4757u : ((corr < 0.35f) ? 0xFFAB1Fu : 0x36F9D8u);
+            g.setColour(colRGB(phiCol, 0.55f));
+            g.fillRoundedRectangle(std::min(midPhi, needleX), rcPhi.top + 2.5f, std::max(2.0f, std::abs(needleX - midPhi)), rcPhi.h() - 5.0f, 2.0f);
+            g.setColour(colRGB(phiCol, 1.0f));
+            g.fillRoundedRectangle(needleX - 1.25f, rcPhi.top + 1.5f, 2.5f, rcPhi.h() - 3.0f, 1.0f);
+
+            // Limiter GR / External Sidechain Active Badge
+            RectF rcGr{ rcPhi.right + 4.0f, mY - 1.0f, rcPhi.right + 32.0f, mY + 12.0f };
+            bool limOn = engine->isLimiterEnabled();
+            bool scAct = (scLvl > 0.008f);
+            g.setColour(scAct ? colRGB(0x00FF9F, 0.25f) : colF(0.11f, 0.08f, 0.20f, 0.86f));
             g.fillRoundedRectangle(rcGr.j(), 4.0f);
-            if (grNorm > 0.02f) {
+            if (grNorm > 0.02f && !scAct) {
                 g.setColour(colRGB(0xFFAB1F, 0.85f));
                 g.fillRoundedRectangle(rcGr.left + 1.0f, rcGr.top + 1.0f, (rcGr.w() - 2.0f) * grNorm, rcGr.h() - 2.0f, 3.0f);
+            } else if (scAct) {
+                float scNorm = std::clamp(scLvl * 2.5f, 0.0f, 1.0f);
+                g.setColour(colRGB(0x36F9D8, 0.80f));
+                g.fillRoundedRectangle(rcGr.left + 1.0f, rcGr.top + 1.0f, (rcGr.w() - 2.0f) * scNorm, rcGr.h() - 2.0f, 3.0f);
             }
-            drawTextFit(g, limOn ? "GR" : "LIM-", rcGr, 8.2f, true,
-                        (grNorm > 0.05f) ? colF(0.05f, 0.03f, 0.08f, 1.0f) : colF(0.65f, 0.62f, 0.78f, limOn ? 0.85f : 0.42f));
+            drawTextFit(g, scAct ? "SC" : (limOn ? "GR" : "LIM-"), rcGr, 8.2f, true,
+                        (scAct || grNorm > 0.05f) ? colF(0.05f, 0.03f, 0.08f, 1.0f) : colF(0.65f, 0.62f, 0.78f, limOn ? 0.85f : 0.42f));
 
             RectF rcClip{ rcGr.right + 4.0f, mY - 1.0f, rcMeterBox.right, mY + 12.0f };
             g.setColour(clipped ? colRGB(0xFF3648, 0.95f) : colF(0.11f, 0.08f, 0.20f, 0.86f));
@@ -2617,8 +2639,10 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
         popupTitle = "TIMELINE QUICK ACTIONS";
         labels = {
             std::string("Paint All Words (") + kEffectMeta[eff].name + ")",
+            "Quantize Regions to Beat",
             "Normalize Audio Clip (-1.0 dBFS)",
             "Trim Intro Silence",
+            "Load Vocal Take (Keep FX)...",
             "Export WAVs to Folder...",
             "Re-Roll Unlocked Presets",
             "Fit Full Song View",
@@ -2778,23 +2802,29 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
         if (idx == 0 && engine->getCapturedFrames() > 0) {
             engine->applyEffectToAllWords(eff);
         } else if (idx == 1 && engine->getCapturedFrames() > 0) {
-            engine->normalizeCapture();
+            engine->quantizeAllRegions();
         } else if (idx == 2 && engine->getCapturedFrames() > 0) {
+            engine->normalizeCapture();
+        } else if (idx == 3 && engine->getCapturedFrames() > 0) {
             if (engine->trimLeadingSilence() > 0.0) {
                 viewStartSec = 0.0;
                 viewDurSec = std::max(2.0, engine->getCaptureSeconds());
                 cachedWordBounds = engine->getWordBoundsSnapshot();
                 cachedWordsFrames = engine->getCapturedFrames();
             }
-        } else if (idx == 3 && engine->getCapturedFrames() > 0) {
+        } else if (idx == 4) {
+            openPopup = PopupKind::None; popupItems.clear();
+            triggerLoadVocalTakeKeepFx();
+            return;
+        } else if (idx == 5 && engine->getCapturedFrames() > 0) {
             openPopup = PopupKind::None; popupItems.clear();
             triggerExportToFolder();
             return;
-        } else if (idx == 4 && engine->getCapturedFrames() > 0) {
+        } else if (idx == 6 && engine->getCapturedFrames() > 0) {
             engine->applyRandomSongPreset();
-        } else if (idx == 5 && engine->getCapturedFrames() > 0) {
+        } else if (idx == 7 && engine->getCapturedFrames() > 0) {
             viewStartSec = 0.0; viewDurSec = std::max(2.0, engine->getCaptureSeconds());
-        } else if (idx == 6) {
+        } else if (idx == 8) {
             if (copiedSettings.valid && engine->getCapturedFrames() > 0) {
                 double s0 = 0.0, s1 = 0.0;
                 if (engine->detectWordBounds(contextClickSec, s0, s1)) {
@@ -3086,6 +3116,46 @@ void VoxPaintEditor::triggerExportPhraseWav(int regionId) {
             safe->engine->exportRegionWavToFile(regionId, f.getFullPathName().toStdString());
         }
         safe->repaint();
+    });
+}
+
+void VoxPaintEditor::triggerLoadVocalTakeKeepFx() {
+    if (!engine) return;
+    exportChooser = std::make_unique<juce::FileChooser>(
+        "Load Vocal Take (Keep Painted FX)",
+        juce::File::getSpecialLocation(juce::File::userDesktopDirectory),
+        "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+    auto openFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
+    juce::Component::SafePointer<VoxPaintEditor> safe(this);
+    exportChooser->launchAsync(openFlags, [safe](const juce::FileChooser& fc) {
+        if (!safe || !safe->engine) return;
+        auto f = fc.getResult();
+        if (!f.existsAsFile()) return;
+        bool loaded = false;
+        if (f.hasFileExtension(".wav")) {
+            loaded = safe->engine->loadWavFile(f.getFullPathName().toStdString(), true);
+        }
+        if (!loaded) {
+            if (auto reader = std::unique_ptr<juce::AudioFormatReader>(safe->formatManager.createReaderFor(f))) {
+                size_t total = static_cast<size_t>(std::min<int64_t>(reader->lengthInSamples,
+                                                                     static_cast<int64_t>(kMaxCaptureSeconds * reader->sampleRate)));
+                if (total > 0) {
+                    juce::AudioBuffer<float> buf(std::max<int>(1, static_cast<int>(reader->numChannels)), static_cast<int>(total));
+                    if (reader->read(&buf, 0, static_cast<int>(total), 0, true, true)) {
+                        const float* l = buf.getReadPointer(0);
+                        const float* r = (buf.getNumChannels() >= 2) ? buf.getReadPointer(1) : l;
+                        loaded = safe->engine->loadStereoBuffer(l, r, total, reader->sampleRate, true);
+                    }
+                }
+            }
+        }
+        if (loaded) {
+            safe->viewStartSec = 0.0;
+            safe->viewDurSec = std::max(2.0, safe->engine->getCaptureSeconds());
+            safe->cachedWordBounds = safe->engine->getWordBoundsSnapshot();
+            safe->cachedWordsFrames = safe->engine->getCapturedFrames();
+            safe->repaint();
+        }
     });
 }
 
@@ -4079,9 +4149,10 @@ void VoxPaintEditor::filesDropped(const juce::StringArray& files, int, int) {
         }
         return;
     }
+    bool keepFx = juce::ModifierKeys::currentModifiers.isAltDown();
     bool loaded = false;
     if (f.hasFileExtension(".wav")) {
-        loaded = engine->loadWavFile(f.getFullPathName().toStdString());
+        loaded = engine->loadWavFile(f.getFullPathName().toStdString(), keepFx);
     }
     if (!loaded) {
         if (auto reader = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(f))) {
@@ -4092,7 +4163,7 @@ void VoxPaintEditor::filesDropped(const juce::StringArray& files, int, int) {
                 if (reader->read(&buf, 0, static_cast<int>(total), 0, true, true)) {
                     const float* l = buf.getReadPointer(0);
                     const float* r = (buf.getNumChannels() >= 2) ? buf.getReadPointer(1) : l;
-                    loaded = engine->loadStereoBuffer(l, r, total, reader->sampleRate);
+                    loaded = engine->loadStereoBuffer(l, r, total, reader->sampleRate, keepFx);
                 }
             }
         }
@@ -4101,7 +4172,7 @@ void VoxPaintEditor::filesDropped(const juce::StringArray& files, int, int) {
         viewStartSec = 0.0;
         viewDurSec = std::max(2.0, engine->getCaptureSeconds());
         particles.clear();
-        usedOnce = false;
+        if (!keepFx) usedOnce = false;
         repaint();
     }
 }
