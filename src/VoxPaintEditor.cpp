@@ -231,7 +231,8 @@ void VoxPaintEditor::updateLayout() {
     int visCount = static_cast<int>(visIdx.size());
     float viewW = rcCarousel.w();
     float gap = 10.0f;
-    float tabW = (viewW - 3.0f * gap) * 0.25f;
+    float tabW = (viewW - 3.35f * gap) / 4.35f;
+    carouselStepPx = tabW + gap;
     float totalTabsW = visCount * tabW + std::max(0, visCount - 1) * gap;
     maxTabScroll = std::max(0.0f, totalTabsW - viewW);
     tabTarget = std::clamp(tabTarget, 0.0f, maxTabScroll);
@@ -283,6 +284,7 @@ int VoxPaintEditor::effectiveInspectorEffect() const {
 
 void VoxPaintEditor::buildInspectorSlots(int eff, const EffectParams& p) {
     inspSlots.clear();
+    rcTapeCurveBox = {};
     if (eff < 0 || eff >= kNumEffects) return;
 
     float x0 = rcInspector.left + 220.0f;
@@ -348,7 +350,6 @@ void VoxPaintEditor::buildInspectorSlots(int eff, const EffectParams& p) {
             break;
         case kTapeStop:
             pushDrop(0, "Speed",  kTapeLens[std::clamp(p.dropA, 0, 3)].label, 4, std::clamp(p.dropA, 0, 3));
-            pushKnob(0, "Curve",  p.knob1);
             pushKnob(1, "Tone",   p.knob2);
             pushKnob(2, "Wobble", p.knob3);
             pushKnob(4, "Level",  p.level);
@@ -505,15 +506,32 @@ void VoxPaintEditor::buildInspectorSlots(int eff, const EffectParams& p) {
 
     int n = static_cast<int>(inspSlots.size());
     if (n <= 0) return;
-    float step = (x1 - x0) / static_cast<float>(n);
-    for (int i = 0; i < n; ++i) {
-        size_t si = static_cast<size_t>(i);
-        float cx = x0 + step * (i + 0.5f);
-        if (inspSlots[si].isDropdown) {
-            float pw = std::min(76.0f, step - 3.0f);
-            inspSlots[si].rc = { cx - pw * 0.5f, cy - 16.0f, cx + pw * 0.5f, cy + 12.0f };
-        } else {
+    if (eff == kTapeStop && n >= 2) {
+        float avail = std::max(260.0f, x1 - x0);
+        float dropW = std::min(62.0f, avail * 0.14f);
+        inspSlots[0].rc = { x0, cy - 16.0f, x0 + dropW, cy + 12.0f };
+        float curveW = std::clamp(avail * 0.29f, 122.0f, 184.0f);
+        float curveX0 = x0 + dropW + 10.0f;
+        rcTapeCurveBox = { curveX0, rcInspector.top + 13.0f, curveX0 + curveW, rcInspector.bottom - 24.0f };
+        float kx0 = rcTapeCurveBox.right + 8.0f;
+        int rem = n - 1;
+        float kStep = (x1 - kx0) / static_cast<float>(std::max(1, rem));
+        for (int i = 1; i < n; ++i) {
+            size_t si = static_cast<size_t>(i);
+            float cx = kx0 + kStep * (static_cast<float>(i - 1) + 0.5f);
             inspSlots[si].rc = { cx - 20.0f, cy - 20.0f, cx + 20.0f, cy + 20.0f };
+        }
+    } else {
+        float step = (x1 - x0) / static_cast<float>(n);
+        for (int i = 0; i < n; ++i) {
+            size_t si = static_cast<size_t>(i);
+            float cx = x0 + step * (i + 0.5f);
+            if (inspSlots[si].isDropdown) {
+                float pw = std::min(76.0f, step - 3.0f);
+                inspSlots[si].rc = { cx - pw * 0.5f, cy - 16.0f, cx + pw * 0.5f, cy + 12.0f };
+            } else {
+                inspSlots[si].rc = { cx - 20.0f, cy - 20.0f, cx + 20.0f, cy + 20.0f };
+            }
         }
     }
 }
@@ -1038,6 +1056,111 @@ void VoxPaintEditor::drawKnobValuePill(juce::Graphics& g, const InspectorSlot& s
     drawTextFit(g, vBuf, rcTip, 9.5f, true, colF(0.98f, 0.97f, 1.0f, 1.0f));
 }
 
+static void computeTapeCurvePlotBounds(const RectF& box, float& px0, float& py0, float& pw, float& ph) {
+    px0 = box.left + 11.0f;
+    float px1 = box.right - 11.0f;
+    py0 = box.top + 9.0f;
+    float py1 = box.bottom - 9.0f;
+    pw = std::max(12.0f, px1 - px0);
+    ph = std::max(12.0f, py1 - py0);
+}
+
+static std::array<juce::Point<float>, 3> getTapeCurveHandlePoints(const RectF& box, const EffectParams& p) {
+    float px0 = 0, py0 = 0, pw = 0, ph = 0;
+    computeTapeCurvePlotBounds(box, px0, py0, pw, ph);
+    float holdFrac = static_cast<float>(std::clamp(p.dropB, 0, 42)) * 0.01f;
+    float midU = holdFrac + (1.0f - holdFrac) * 0.5f;
+    float v0 = static_cast<float>(evalTapeStopCurve(p, holdFrac));
+    float v1 = static_cast<float>(evalTapeStopCurve(p, midU));
+    float v2 = static_cast<float>(evalTapeStopCurve(p, 1.0));
+    return {{
+        { px0 + holdFrac * pw, py0 + (1.0f - v0) * ph },
+        { px0 + midU * pw,     py0 + (1.0f - v1) * ph },
+        { px0 + pw,            py0 + (1.0f - v2) * ph }
+    }};
+}
+
+void VoxPaintEditor::drawTapeStopCurveEditor(juce::Graphics& g, const EffectParams& p, uint32_t accentRGB) {
+    if (rcTapeCurveBox.w() < 40.0f || rcTapeCurveBox.h() < 24.0f) return;
+    juce::ColourGradient boxGrad(colF(0.06f, 0.042f, 0.105f, 0.96f), rcTapeCurveBox.left, rcTapeCurveBox.top,
+                                 colF(0.025f, 0.018f, 0.055f, 0.98f), rcTapeCurveBox.left, rcTapeCurveBox.bottom, false);
+    g.setGradientFill(boxGrad);
+    g.fillRoundedRectangle(rcTapeCurveBox.j(), 10.0f);
+    g.setColour(colRGB(accentRGB, (dragMode == DragMode::TapeCurveDrag || rcTapeCurveBox.contains(mouseX, mouseY)) ? 0.72f : 0.36f));
+    g.drawRoundedRectangle(rcTapeCurveBox.j(), 10.0f, 1.15f);
+
+    float px0 = 0, py0 = 0, pw = 0, ph = 0;
+    computeTapeCurvePlotBounds(rcTapeCurveBox, px0, py0, pw, ph);
+
+    g.setColour(colF(1.0f, 1.0f, 1.0f, 0.07f));
+    for (int r = 0; r <= 2; ++r) {
+        float gy = py0 + (static_cast<float>(r) * 0.5f) * ph;
+        g.drawLine(px0, gy, px0 + pw, gy, 0.8f);
+    }
+    for (int c = 1; c < 4; ++c) {
+        float gx = px0 + (static_cast<float>(c) * 0.25f) * pw;
+        g.drawLine(gx, py0, gx, py0 + ph, 0.8f);
+    }
+
+    juce::Path curvePath, fillPath;
+    constexpr int kSteps = 44;
+    for (int i = 0; i <= kSteps; ++i) {
+        double u = static_cast<double>(i) / static_cast<double>(kSteps);
+        float vx = px0 + static_cast<float>(u) * pw;
+        float speed = static_cast<float>(evalTapeStopCurve(p, u));
+        float vy = py0 + (1.0f - speed) * ph;
+        if (i == 0) {
+            curvePath.startNewSubPath(vx, vy);
+            fillPath.startNewSubPath(vx, py0 + ph);
+            fillPath.lineTo(vx, vy);
+        } else {
+            curvePath.lineTo(vx, vy);
+            fillPath.lineTo(vx, vy);
+        }
+    }
+    fillPath.lineTo(px0 + pw, py0 + ph);
+    fillPath.closeSubPath();
+
+    juce::ColourGradient areaGrad(colRGB(accentRGB, 0.34f), px0, py0,
+                                  colRGB(accentRGB, 0.03f), px0, py0 + ph, false);
+    g.setGradientFill(areaGrad);
+    g.fillPath(fillPath);
+
+    g.setColour(colRGB(accentRGB, 0.26f));
+    g.strokePath(curvePath, juce::PathStrokeType(5.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(colRGB(accentRGB, 0.96f));
+    g.strokePath(curvePath, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    auto pts = getTapeCurveHandlePoints(rcTapeCurveBox, p);
+    for (int i = 0; i < 3; ++i) {
+        bool hot = (dragMode == DragMode::TapeCurveDrag && dragTapeHandle == i) ||
+                   (dragMode == DragMode::None && hoverTapeHandle == i);
+        float hr = hot ? 5.2f : 4.1f;
+        g.setColour(colRGB(accentRGB, hot ? 0.55f : 0.28f));
+        g.fillEllipse(pts[static_cast<size_t>(i)].x - hr * 1.8f, pts[static_cast<size_t>(i)].y - hr * 1.8f, hr * 3.6f, hr * 3.6f);
+        g.setColour(colF(0.05f, 0.03f, 0.10f, 0.96f));
+        g.fillEllipse(pts[static_cast<size_t>(i)].x - (hr + 1.0f), pts[static_cast<size_t>(i)].y - (hr + 1.0f), (hr + 1.0f) * 2.0f, (hr + 1.0f) * 2.0f);
+        g.setColour(colF(0.99f, 0.98f, 1.0f, 1.0f));
+        g.fillEllipse(pts[static_cast<size_t>(i)].x - hr, pts[static_cast<size_t>(i)].y - hr, hr * 2.0f, hr * 2.0f);
+    }
+
+    if (dragMode == DragMode::TapeCurveDrag && dragTapeHandle >= 0 && dragTapeHandle < 3) {
+        char tip[32];
+        if (dragTapeHandle == 0) std::snprintf(tip, sizeof(tip), "Hold %d%%", std::clamp(p.dropB, 0, 42));
+        else if (dragTapeHandle == 1) std::snprintf(tip, sizeof(tip), "Curve %d%%", static_cast<int>(std::round(p.knob1 * 100.0f)));
+        else std::snprintf(tip, sizeof(tip), "Floor %d%%", static_cast<int>(std::round(p.knob4 * 42.0f)));
+        float hx = std::clamp(pts[static_cast<size_t>(dragTapeHandle)].x, rcTapeCurveBox.left + 26.0f, rcTapeCurveBox.right - 26.0f);
+        RectF rcTip{ hx - 26.0f, rcTapeCurveBox.top - 14.0f, hx + 26.0f, rcTapeCurveBox.top + 1.0f };
+        g.setColour(colF(0.06f, 0.04f, 0.13f, 0.96f)); g.fillRoundedRectangle(rcTip.j(), 4.5f);
+        g.setColour(colRGB(accentRGB, 0.92f)); g.drawRoundedRectangle(rcTip.j(), 4.5f, 1.0f);
+        drawTextFit(g, tip, rcTip, 8.8f, true, colF(0.98f, 0.97f, 1.0f, 1.0f));
+    }
+
+    drawTextFit(g, "Drag how it slows down",
+                { rcTapeCurveBox.left - 8.0f, rcTapeCurveBox.bottom + 3.0f, rcTapeCurveBox.right + 8.0f, rcTapeCurveBox.bottom + 18.0f },
+                9.8f, true, colF(0.74f, 0.72f, 0.86f, 1.0f));
+}
+
 void VoxPaintEditor::drawDropdownPill(juce::Graphics& g, const InspectorSlot& slot, uint32_t accentRGB) {
     drawAcrylicKey3D(g, slot.rc, 8.0f, accentRGB, false, false, false, 0.94f);
     drawTextFit(g, slot.valueStr + " v", slot.rc, 9.4f, true, colF(0.96f, 0.96f, 1.0f, 1.0f));
@@ -1211,6 +1334,39 @@ void VoxPaintEditor::drawPaintedMotionFX(juce::Graphics& g, const PaintRegion& r
 
     switch (rg.effectId) {
         case kBackverb:
+            if (rg.params.dropB > 0) {
+                double regDur = std::max(0.05, rg.endSec - rg.startSec);
+                double cyclesPerBar = kTremoloRates[std::clamp(rg.params.dropB, 0, 12)].beatsOrMult;
+                double bpmNow = engine ? engine->getBpm() : 140.0;
+                double hz = (bpmNow / 60.0) * (cyclesPerBar / 4.0);
+                int steps = std::clamp(static_cast<int>(span * 0.42f), 20, 150);
+                float dx = span / static_cast<float>(steps);
+                juce::Path scallopTop, scallopBot;
+                for (int s = 0; s <= steps; ++s) {
+                    float uf = static_cast<float>(s) / static_cast<float>(steps);
+                    double tSec = static_cast<double>(uf) * regDur;
+                    float w = 0.5f + 0.5f * static_cast<float>(std::sin(2.0 * kPi * hz * tSec));
+                    float env = 0.14f + 0.86f * w * w;
+                    float xPos = x0 + uf * span;
+                    float ampTop = midY - maxAmp * (0.20f + 0.62f * env);
+                    float ampBot = midY + maxAmp * (0.20f + 0.62f * env);
+                    if (s == 0) {
+                        scallopTop.startNewSubPath(xPos, ampTop);
+                        scallopBot.startNewSubPath(xPos, ampBot);
+                    } else {
+                        scallopTop.lineTo(xPos, ampTop);
+                        scallopBot.lineTo(xPos, ampBot);
+                    }
+                    if (s < steps && env < 0.45f) {
+                        float notchA = (0.45f - env) * 1.15f;
+                        g.setColour(colF(0.035f, 0.022f, 0.068f, std::min(0.68f, notchA)));
+                        g.fillRect(xPos, midY - maxAmp * 0.94f, dx + 0.6f, maxAmp * 1.88f);
+                    }
+                }
+                g.setColour(colRGB(col, 0.72f));
+                g.strokePath(scallopTop, juce::PathStrokeType(1.35f));
+                g.strokePath(scallopBot, juce::PathStrokeType(1.35f));
+            }
             for (int k = 0; k < 4; ++k) {
                 float u = std::fmod(t * 0.72f + k * 0.25f, 1.0f);
                 float px = x0 + u * span;
@@ -1708,7 +1864,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         g.strokePath(tray, juce::PathStrokeType(1.65f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
         if (canDragOut) {
-            drawTextFit(g, "Drag out", { rDragT.left + 26.0f, rDragT.top, rDragT.right - 34.0f, rDragT.bottom },
+            drawTextFit(g, makingExport ? "Making..." : "Drag out", { rDragT.left + 26.0f, rDragT.top, rDragT.right - 34.0f, rDragT.bottom },
                         11.6f, true, fgCol, juce::Justification::centredLeft);
             bool seen[kNumEffects]{};
             std::vector<int> usedEffs;
@@ -1728,7 +1884,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 g.drawEllipse(dx - 3.8f, cy - 3.8f, 7.6f, 7.6f, 1.1f);
             }
         } else {
-            drawTextFit(g, "Drag out", { iconX + 10.0f, rDragT.top, rDragT.right - 8.0f, rDragT.bottom },
+            drawTextFit(g, makingExport ? "Making..." : "Drag out", { iconX + 10.0f, rDragT.top, rDragT.right - 8.0f, rDragT.bottom },
                         12.2f, true, fgCol, juce::Justification::centredLeft);
         }
     }
@@ -1759,16 +1915,16 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 g.restoreState();
             }
 
-            float icx = rcTabs[i].left + 29.0f;
+            float icx = rcTabs[i].left + 24.0f;
             float icy = rcTabs[i].cy() + (isHov && !isSel ? -0.5f : 0.0f);
             g.setColour(isSel ? colF(0.05f, 0.03f, 0.12f, 0.16f) : colRGB(c, 0.14f));
-            g.fillRoundedRectangle(icx - 14.0f, icy - 13.0f, 28.0f, 26.0f, 8.0f);
+            g.fillRoundedRectangle(icx - 13.0f, icy - 12.5f, 26.0f, 25.0f, 7.5f);
             g.setColour(isSel ? colF(1.0f, 1.0f, 1.0f, 0.32f) : colRGB(c, 0.38f));
-            g.drawRoundedRectangle(icx - 14.0f, icy - 13.0f, 28.0f, 26.0f, 8.0f, 0.9f);
-            drawEffectIcon(g, i, icx, icy, 17.5f, isSel ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colRGB(c));
+            g.drawRoundedRectangle(icx - 13.0f, icy - 12.5f, 26.0f, 25.0f, 7.5f, 0.9f);
+            drawEffectIcon(g, i, icx, icy, 16.5f, isSel ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colRGB(c));
 
-            drawTextFit(g, kEffectMeta[i].name, { rcTabs[i].left + 50.0f, rcTabs[i].top, rcTabs[i].right - 22.0f, rcTabs[i].bottom },
-                        13.0f, true, isSel ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colF(0.96f, 0.96f, 1.0f, 1.0f),
+            drawTextFit(g, kEffectMeta[i].name, { rcTabs[i].left + 44.0f, rcTabs[i].top, rcTabs[i].right - 16.0f, rcTabs[i].bottom },
+                        12.2f, true, isSel ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colF(0.96f, 0.96f, 1.0f, 1.0f),
                         juce::Justification::centredLeft);
 
             bool isFav = engine->isEffectFavorite(i);
@@ -1799,6 +1955,18 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 drawAcrylicKey3D(g, badge, 10.0f, c, true, false, false, 1.0f);
                 drawTextFit(g, juce::String(cnt), badge, 10.0f, true, colF(0.04f, 0.03f, 0.08f, 1.0f));
             }
+        }
+        if (tabScroll > 2.0f) {
+            juce::ColourGradient lFade(colF(0.065f, 0.036f, 0.135f, 0.80f), rcCarousel.left - 2.0f, rcCarousel.cy(),
+                                       colF(0.065f, 0.036f, 0.135f, 0.0f),  rcCarousel.left + 22.0f, rcCarousel.cy(), false);
+            g.setGradientFill(lFade);
+            g.fillRoundedRectangle(rcCarousel.left - 2.0f, rcCarousel.top - 1.0f, 24.0f, rcCarousel.h() + 2.0f, 8.0f);
+        }
+        if (tabScroll < maxTabScroll - 2.0f) {
+            juce::ColourGradient rFade(colF(0.065f, 0.036f, 0.135f, 0.0f),  rcCarousel.right - 26.0f, rcCarousel.cy(),
+                                       colF(0.065f, 0.036f, 0.135f, 0.78f), rcCarousel.right + 2.0f,  rcCarousel.cy(), false);
+            g.setGradientFill(rFade);
+            g.fillRoundedRectangle(rcCarousel.right - 26.0f, rcCarousel.top - 1.0f, 28.0f, rcCarousel.h() + 2.0f, 8.0f);
         }
         g.restoreState();
     }
@@ -1856,7 +2024,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                     for (int gi = g0; gi <= g1; ++gi) {
                         float gx = secToX(gi * stepSec);
                         if (gx >= rcStage.left + 12.0f && gx <= rcStage.right - 12.0f)
-                            g.drawLine(gx, rcStage.top + 22.0f, gx, rcStage.bottom - 34.0f, 0.8f);
+                            g.drawLine(gx, rcStage.top + 28.0f, gx, rcStage.bottom - 34.0f, 0.8f);
                     }
                 }
             }
@@ -1872,14 +2040,14 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                     bool isMajor = (b % labelStep) == 0;
                     if (isMajor) {
                         g.setColour(colF(0.55f, 0.48f, 0.78f, 0.22f));
-                        g.drawLine(bx, rcStage.top + 22.0f, bx, rcStage.bottom - 34.0f, 1.0f);
+                        g.drawLine(bx, rcStage.top + 28.0f, bx, rcStage.bottom - 34.0f, 1.0f);
                     } else if ((b % gridStep) == 0) {
                         g.setColour(colF(0.45f, 0.40f, 0.65f, 0.11f));
-                        g.drawLine(bx, rcStage.top + 22.0f, bx, rcStage.bottom - 34.0f, 0.85f);
+                        g.drawLine(bx, rcStage.top + 28.0f, bx, rcStage.bottom - 34.0f, 0.85f);
                     }
                     if (isMajor && bx + 12.0f < rulerMaxX) {
-                        drawTextFit(g, juce::String(startBar + b), { bx - 16.0f, rcStage.top + 5.0f, bx + 16.0f, rcStage.top + 20.0f },
-                                    10.0f, true, colF(0.58f, 0.56f, 0.74f, 0.92f));
+                        drawTextFit(g, juce::String(startBar + b), { bx - 16.0f, rcStage.top + 15.0f, bx + 16.0f, rcStage.top + 27.5f },
+                                    9.8f, true, colF(0.58f, 0.56f, 0.74f, 0.92f));
                     }
                 }
             }
@@ -1903,14 +2071,14 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                     float bw = std::clamp(static_cast<float>(rcStage.w() * (beatSec * 0.22 / std::max(0.01, viewDurSec))), 3.0f, 11.0f);
                     if (pxB + bw >= rcStage.left + 12.0f && pxB <= rcStage.right - 12.0f) {
                         g.setColour(colRGB(0xC77DFF, beatAlpha));
-                        g.fillRect(std::max(rcStage.left + 12.0f, pxB - 1.0f), rcStage.top + 22.0f,
-                                   bw, rcStage.bottom - rcStage.top - 56.0f);
+                        g.fillRect(std::max(rcStage.left + 12.0f, pxB - 1.0f), rcStage.top + 28.0f,
+                                   bw, rcStage.bottom - rcStage.top - 62.0f);
                     }
                 }
             }
         }
 
-        // Loop Phrase Ruler Bracket
+        // Loop Phrase Background Tint
         {
             double audS0 = 0.0, audS1 = 0.0;
             bool audLoop = false;
@@ -1919,17 +2087,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 float lx1 = std::clamp(secToX(audS1), rcStage.left + 8.0f, rcStage.right - 8.0f);
                 if (lx1 > lx0 + 4.0f) {
                     g.setColour(colRGB(0x00F5FF, 0.055f));
-                    g.fillRect(lx0, rcStage.top + 22.0f, lx1 - lx0, rcStage.bottom - rcStage.top - 56.0f);
-                    g.setColour(colRGB(0x091F2C, 0.92f));
-                    g.fillRoundedRectangle(lx0, rcStage.top + 3.0f, lx1 - lx0, 17.0f, 5.0f);
-                    g.setColour(colRGB(0x00F5FF, 0.16f));
-                    g.fillRoundedRectangle(lx0, rcStage.top + 3.0f, lx1 - lx0, 17.0f, 5.0f);
-                    g.setColour(colRGB(0x00F5FF, 0.92f));
-                    g.drawRoundedRectangle(lx0, rcStage.top + 3.0f, lx1 - lx0, 17.0f, 5.0f, 1.25f);
-                    if (lx1 - lx0 >= 46.0f) {
-                        drawTextFit(g, "LOOP  x", { lx0 + 3.0f, rcStage.top + 3.0f, lx1 - 3.0f, rcStage.top + 20.0f },
-                                    9.2f, true, colRGB(0x00F5FF, 0.98f));
-                    }
+                    g.fillRect(lx0, rcStage.top + 28.0f, lx1 - lx0, rcStage.bottom - rcStage.top - 62.0f);
                 }
             }
         }
@@ -1945,11 +2103,11 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 bool isHotWord = (hovSec >= wb.first && hovSec <= wb.second && dragMode == DragMode::None);
                 if (isHotWord) {
                     g.setColour(colRGB(brushRGB, 0.085f));
-                    g.fillRect(wx0, rcStage.top + 22.0f, wx1 - wx0, rcStage.bottom - rcStage.top - 56.0f);
+                    g.fillRect(wx0, rcStage.top + 28.0f, wx1 - wx0, rcStage.bottom - rcStage.top - 62.0f);
                 }
                 g.setColour(isHotWord ? colRGB(brushRGB, 0.45f) : colF(0.62f, 0.56f, 0.88f, 0.16f));
-                g.drawLine(wx0, rcStage.top + 24.0f, wx0, rcStage.bottom - 36.0f, isHotWord ? 1.2f : 0.75f);
-                g.drawLine(wx1, rcStage.top + 24.0f, wx1, rcStage.bottom - 36.0f, isHotWord ? 1.2f : 0.75f);
+                g.drawLine(wx0, rcStage.top + 28.0f, wx0, rcStage.bottom - 36.0f, isHotWord ? 1.2f : 0.75f);
+                g.drawLine(wx1, rcStage.top + 28.0f, wx1, rcStage.bottom - 36.0f, isHotWord ? 1.2f : 0.75f);
             }
         }
 
@@ -2134,15 +2292,15 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             if (px >= rcStage.left + 8.0f && px <= rcStage.right - 8.0f) {
                 juce::Colour phCol = capNow ? colRGB(0xFF425A, 0.96f) : colF(1.0f, 1.0f, 1.0f, 0.95f);
                 g.setColour(capNow ? colRGB(0xFF425A, 0.28f) : colF(1.0f, 1.0f, 1.0f, 0.16f));
-                g.drawLine(px, rcStage.top + 16.0f, px, rcStage.bottom - 24.0f, 8.0f);
+                g.drawLine(px, rcStage.top + 21.0f, px, rcStage.bottom - 24.0f, 8.0f);
                 g.setColour(phCol);
-                g.drawLine(px, rcStage.top + 16.0f, px, rcStage.bottom - 24.0f, 1.8f);
+                g.drawLine(px, rcStage.top + 21.0f, px, rcStage.bottom - 24.0f, 1.8f);
                 juce::Path capPg;
-                capPg.startNewSubPath(px - 4.5f, rcStage.top + 8.0f);
-                capPg.lineTo(px + 4.5f, rcStage.top + 8.0f);
-                capPg.lineTo(px + 4.5f, rcStage.top + 13.0f);
-                capPg.lineTo(px,        rcStage.top + 17.5f);
-                capPg.lineTo(px - 4.5f, rcStage.top + 13.0f);
+                capPg.startNewSubPath(px - 4.5f, rcStage.top + 15.0f);
+                capPg.lineTo(px + 4.5f, rcStage.top + 15.0f);
+                capPg.lineTo(px + 4.5f, rcStage.top + 19.5f);
+                capPg.lineTo(px,        rcStage.top + 24.0f);
+                capPg.lineTo(px - 4.5f, rcStage.top + 19.5f);
                 capPg.closeSubPath();
                 g.fillPath(capPg);
             }
@@ -2195,11 +2353,11 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 float finPx  = std::clamp(usableSpan * (rg.fadeInMs  / durMs), 4.0f, usableSpan * 0.46f);
                 float foutPx = std::clamp(usableSpan * (rg.fadeOutMs / durMs), 4.0f, usableSpan * 0.46f);
                 g.setColour(colRGB(c, rg.muted ? 0.35f : 0.95f));
-                g.drawLine(x0, rcStage.top + 24.0f, x0, pillY + 7.0f, 1.8f);
-                g.drawLine(x1, rcStage.top + 24.0f, x1, pillY + 7.0f, 1.8f);
+                g.drawLine(x0, rcStage.top + 28.0f, x0, pillY + 7.0f, 1.8f);
+                g.drawLine(x1, rcStage.top + 28.0f, x1, pillY + 7.0f, 1.8f);
                 {
-                    float topY = rcStage.top + 27.0f;
-                    float botY = rcStage.top + 54.0f;
+                    float topY = rcStage.top + 31.0f;
+                    float botY = rcStage.top + 56.0f;
                     juce::Path finCurve, foutCurve, finWedge, foutWedge;
                     finCurve.startNewSubPath(x0, botY);
                     finCurve.cubicTo(x0 + finPx * 0.45f, botY, x0 + finPx * 0.55f, topY, x0 + finPx, topY);
@@ -2222,8 +2380,8 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 }
 
                 if (!rg.locked) {
-                    hit.rcFadeInHandle  = { x0 + finPx - 5.0f,  rcStage.top + 22.0f, x0 + finPx + 5.0f,  rcStage.top + 32.0f };
-                    hit.rcFadeOutHandle = { x1 - foutPx - 5.0f, rcStage.top + 22.0f, x1 - foutPx + 5.0f, rcStage.top + 32.0f };
+                    hit.rcFadeInHandle  = { x0 + finPx - 5.0f,  rcStage.top + 26.0f, x0 + finPx + 5.0f,  rcStage.top + 36.0f };
+                    hit.rcFadeOutHandle = { x1 - foutPx - 5.0f, rcStage.top + 26.0f, x1 - foutPx + 5.0f, rcStage.top + 36.0f };
                     for (const auto& fh : { hit.rcFadeInHandle, hit.rcFadeOutHandle }) {
                         g.setColour(colRGB(c, 0.96f)); g.fillRoundedRectangle(fh.j(), 4.5f);
                         g.setColour(colF(0.04f, 0.03f, 0.08f, 1.0f)); g.drawRoundedRectangle(fh.j(), 4.5f, 1.0f);
@@ -2338,7 +2496,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             char tipTxt[48];
             std::snprintf(tipTxt, sizeof(tipTxt), "B%d.%d | %.2fs", bar, beat, sec);
             float tx0 = std::clamp(mouseX - 42.0f, rcStage.left + 8.0f, rcStage.right - 92.0f);
-            RectF rcTip{ tx0, rcStage.top + 22.0f, tx0 + 84.0f, rcStage.top + 38.0f };
+            RectF rcTip{ tx0, rcStage.top + 29.0f, tx0 + 84.0f, rcStage.top + 45.0f };
             g.setColour(colF(0.06f, 0.04f, 0.13f, 0.94f)); g.fillRoundedRectangle(rcTip.j(), 5.0f);
             g.setColour(colRGB(brushRGB, 0.88f)); g.drawRoundedRectangle(rcTip.j(), 5.0f, 1.0f);
             drawTextFit(g, tipTxt, rcTip, 9.2f, true, colF(0.98f, 0.97f, 1.0f, 1.0f));
@@ -2359,20 +2517,69 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             g.drawLine(cx + r, cy + r, cx + r - 2.8f, cy + r, 1.3f); g.drawLine(cx + r, cy + r, cx + r, cy + r - 2.8f, 1.3f);
         }
 
+        {
+            double audS0 = 0.0, audS1 = 0.0;
+            bool audLoop = false;
+            if (engine->getAuditionSpanSec(audS0, audS1, audLoop) && audLoop) {
+                float lx0 = std::clamp(secToX(audS0), rcStage.left + 8.0f, rcStage.right - 8.0f);
+                float lx1 = std::clamp(secToX(audS1), rcStage.left + 8.0f, rcStage.right - 8.0f);
+                if (lx1 > lx0 + 4.0f) {
+                    g.setColour(colRGB(0x091F2C, 0.94f));
+                    g.fillRoundedRectangle(lx0, rcStage.top + 15.0f, lx1 - lx0, 14.0f, 4.5f);
+                    g.setColour(colRGB(0x00F5FF, 0.18f));
+                    g.fillRoundedRectangle(lx0, rcStage.top + 15.0f, lx1 - lx0, 14.0f, 4.5f);
+                    g.setColour(colRGB(0x00F5FF, 0.94f));
+                    g.drawRoundedRectangle(lx0, rcStage.top + 15.0f, lx1 - lx0, 14.0f, 4.5f, 1.15f);
+                    if (lx1 - lx0 >= 44.0f) {
+                        drawTextFit(g, "LOOP  x", { lx0 + 3.0f, rcStage.top + 15.0f, lx1 - 3.0f, rcStage.top + 29.0f },
+                                    8.8f, true, colRGB(0x00F5FF, 1.0f));
+                    }
+                }
+            }
+        }
+
         double capDurNav = engine->getCaptureSeconds();
-        if (engine->getCapturedFrames() > 0 && capDurNav > 0.25 && viewDurSec < capDurNav - 0.05) {
-            rcTimelineScroll = { rcStage.left + 16.0f, rcStage.bottom - 9.5f, rcZoomOut.left - 12.0f, rcStage.bottom - 3.5f };
-            g.setColour(colF(0.14f, 0.11f, 0.24f, 0.75f));
-            g.fillRoundedRectangle(rcTimelineScroll.j(), 3.0f);
-            double sFrac = std::clamp(viewStartSec / capDurNav, 0.0, 1.0);
-            double eFrac = std::clamp((viewStartSec + viewDurSec) / capDurNav, 0.0, 1.0);
-            float tx0 = rcTimelineScroll.left + static_cast<float>(sFrac) * rcTimelineScroll.w();
-            float tx1 = std::max(tx0 + 18.0f, rcTimelineScroll.left + static_cast<float>(eFrac) * rcTimelineScroll.w());
-            tx1 = std::min(tx1, rcTimelineScroll.right);
-            if (tx1 - tx0 < 18.0f) tx0 = std::max(rcTimelineScroll.left, tx1 - 18.0f);
-            bool hotScroll = (dragMode == DragMode::ScrollbarDrag) || rcTimelineScroll.contains(mouseX, mouseY);
-            g.setColour(colRGB(0xA066FF, hotScroll ? 0.95f : 0.72f));
-            g.fillRoundedRectangle(tx0, rcTimelineScroll.top, tx1 - tx0, rcTimelineScroll.h(), 3.0f);
+        if (engine->getCapturedFrames() > 0 && capDurNav > 0.1) {
+            rcTimelineScroll = { rcStage.left + 14.0f, rcStage.top + 4.5f, rcMeterBox.left - 14.0f, rcStage.top + 13.0f };
+            g.setColour(colF(0.11f, 0.08f, 0.21f, 0.85f));
+            g.fillRoundedRectangle(rcTimelineScroll.j(), 4.0f);
+            g.setColour(colF(0.32f, 0.27f, 0.50f, 0.55f));
+            g.drawRoundedRectangle(rcTimelineScroll.j(), 4.0f, 0.8f);
+
+            {
+                g.saveState();
+                juce::Path clipMini; clipMini.addRoundedRectangle(rcTimelineScroll.j(), 4.0f);
+                g.reduceClipRegion(clipMini);
+                float mw = rcTimelineScroll.w();
+                for (const auto& rg : regs) {
+                    float f0 = static_cast<float>(std::clamp(rg.startSec / capDurNav, 0.0, 1.0));
+                    float f1 = static_cast<float>(std::clamp(rg.endSec   / capDurNav, 0.0, 1.0));
+                    float mx0 = rcTimelineScroll.left + f0 * mw;
+                    float mx1 = std::max(mx0 + 3.0f, rcTimelineScroll.left + f1 * mw);
+                    mx1 = std::min(mx1, rcTimelineScroll.right);
+                    g.setColour(colRGB(kEffectMeta[rg.effectId].colorRGB, rg.muted ? 0.30f : 0.92f));
+                    g.fillRoundedRectangle(mx0, rcTimelineScroll.top + 1.2f, std::max(2.0f, mx1 - mx0), rcTimelineScroll.h() - 2.4f, 2.2f);
+                }
+                double phMini = static_cast<double>(engine->getPlayhead()) / engine->getSampleRate();
+                float mphX = rcTimelineScroll.left + static_cast<float>(std::clamp(phMini / capDurNav, 0.0, 1.0)) * mw;
+                g.setColour(colF(1.0f, 1.0f, 1.0f, 0.82f));
+                g.fillRect(mphX - 0.8f, rcTimelineScroll.top, 1.6f, rcTimelineScroll.h());
+                g.restoreState();
+            }
+
+            if (viewDurSec < capDurNav - 0.05) {
+                double sFrac = std::clamp(viewStartSec / capDurNav, 0.0, 1.0);
+                double eFrac = std::clamp((viewStartSec + viewDurSec) / capDurNav, 0.0, 1.0);
+                float tx0 = rcTimelineScroll.left + static_cast<float>(sFrac) * rcTimelineScroll.w();
+                float tx1 = std::max(tx0 + 18.0f, rcTimelineScroll.left + static_cast<float>(eFrac) * rcTimelineScroll.w());
+                tx1 = std::min(tx1, rcTimelineScroll.right);
+                if (tx1 - tx0 < 18.0f) tx0 = std::max(rcTimelineScroll.left, tx1 - 18.0f);
+                bool hotScroll = (dragMode == DragMode::ScrollbarDrag) || rcTimelineScroll.contains(mouseX, mouseY);
+                g.setColour(colF(0.95f, 0.92f, 1.0f, hotScroll ? 0.24f : 0.14f));
+                g.fillRoundedRectangle(tx0, rcTimelineScroll.top - 0.5f, tx1 - tx0, rcTimelineScroll.h() + 1.0f, 4.0f);
+                g.setColour(colRGB(0xE8D8FF, hotScroll ? 0.96f : 0.72f));
+                g.drawRoundedRectangle(tx0, rcTimelineScroll.top - 0.5f, tx1 - tx0, rcTimelineScroll.h() + 1.0f, 4.0f, 1.25f);
+            }
         } else {
             rcTimelineScroll = {};
         }
@@ -2380,8 +2587,8 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         if (isBrushStageCursor(mouseX, mouseY)) {
             uint32_t bc = kEffectMeta[activeEffect].colorRGB;
             if (engine->getCapturedFrames() > 0 && dragMode == DragMode::None) {
-                g.setColour(colRGB(bc, 0.16f)); g.drawLine(mouseX, rcStage.top + 20.0f, mouseX, rcStage.bottom - 38.0f, 10.0f);
-                g.setColour(colRGB(bc, 0.72f)); g.drawLine(mouseX, rcStage.top + 20.0f, mouseX, rcStage.bottom - 38.0f, 1.5f);
+                g.setColour(colRGB(bc, 0.16f)); g.drawLine(mouseX, rcStage.top + 27.0f, mouseX, rcStage.bottom - 38.0f, 10.0f);
+                g.setColour(colRGB(bc, 0.72f)); g.drawLine(mouseX, rcStage.top + 27.0f, mouseX, rcStage.bottom - 38.0f, 1.5f);
             }
             drawPaintbrush(g, mouseX, mouseY, bc);
         }
@@ -2434,6 +2641,9 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
 
         EffectParams ep = engine->getActiveParams(selRegId, effInspector);
         buildInspectorSlots(effInspector, ep);
+        if (effInspector == kTapeStop) {
+            drawTapeStopCurveEditor(g, ep, brushRGB);
+        }
         for (const auto& s : inspSlots) {
             if (s.isDropdown) {
                 drawDropdownPill(g, s, brushRGB);
@@ -3056,14 +3266,27 @@ void VoxPaintEditor::updateHoverBtn(float x, float y) {
     else hoverBtn = 0;
 
     hoverKnobSlot = -1;
+    hoverTapeHandle = -1;
     if (rcInspector.contains(x, y) && effectiveInspectorEffect() >= 0) {
         for (const auto& s : inspSlots) {
             if (!s.isDropdown && s.rc.contains(x, y)) { hoverKnobSlot = s.slotId; break; }
+        }
+        if (effectiveInspectorEffect() == kTapeStop && rcTapeCurveBox.contains(x, y) && engine) {
+            EffectParams ep = engine->getActiveParams(engine->getSelectedRegionId(), kTapeStop);
+            auto pts = getTapeCurveHandlePoints(rcTapeCurveBox, ep);
+            float bestD = 18.0f;
+            for (int hi = 0; hi < 3; ++hi) {
+                float d = std::hypot(x - pts[static_cast<size_t>(hi)].x, y - pts[static_cast<size_t>(hi)].y);
+                if (d < bestD) { bestD = d; hoverTapeHandle = hi; }
+            }
         }
     }
 }
 
 void VoxPaintEditor::triggerDragOut(bool singlePhrase) {
+    makingExport = true;
+    repaint();
+    if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
     auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("VoxPaint_Out");
     tempDir.createDirectory();
     std::vector<std::string> files;
@@ -3074,6 +3297,8 @@ void VoxPaintEditor::triggerDragOut(bool singlePhrase) {
     } else {
         files = engine->exportStemsToDir(tempDir.getFullPathName().toStdString());
     }
+    makingExport = false;
+    repaint();
     if (files.empty()) return;
     juce::StringArray juceFiles;
     for (const auto& f : files) juceFiles.add(juce::String::fromUTF8(f.c_str()));
@@ -3091,8 +3316,12 @@ void VoxPaintEditor::triggerExportToFolder() {
         if (!safe || !safe->engine) return;
         auto dir = fc.getResult();
         if (!dir.exists() || !dir.isDirectory()) return;
+        safe->makingExport = true;
+        safe->repaint();
+        if (auto* peer = safe->getPeer()) peer->performAnyPendingRepaintsNow();
         auto files = safe->engine->exportStemsToDir(dir.getFullPathName().toStdString());
         (void)files;
+        safe->makingExport = false;
         safe->repaint();
     });
 }
@@ -3357,6 +3586,9 @@ void VoxPaintEditor::mouseExit(const juce::MouseEvent&) {
 bool VoxPaintEditor::isOverStageControl(float x, float y) const {
     if (rcZoomOut.contains(x, y) || rcZoomIn.contains(x, y) || rcZoomFit.contains(x, y) || rcMeterBox.contains(x, y))
         return true;
+    if (rcTimelineScroll.w() > 10.0f &&
+        RectF{ rcTimelineScroll.left, rcTimelineScroll.top - 4.0f, rcTimelineScroll.right, rcTimelineScroll.bottom + 4.0f }.contains(x, y))
+        return true;
     if (engine && engine->getCapturedFrames() > 0 && engine->getRegionsSnapshot().empty() &&
         (rcSurpriseBtn.contains(x, y) || rcPaintAllBtn.contains(x, y)))
         return true;
@@ -3388,10 +3620,11 @@ void VoxPaintEditor::updateActiveCursor() {
     }
 
     brushOsCursorHidden = false;
-    if (rcSig.contains(mouseX, mouseY)) {
+    if (rcSig.contains(mouseX, mouseY) || dragMode == DragMode::TapeCurveDrag ||
+        (effectiveInspectorEffect() == kTapeStop && rcTapeCurveBox.contains(mouseX, mouseY))) {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
     } else if (dragMode == DragMode::PanView || dragMode == DragMode::ScrollbarDrag ||
-               (rcTimelineScroll.w() > 10.0f && RectF{ rcTimelineScroll.left, rcTimelineScroll.top - 4.0f, rcTimelineScroll.right, rcTimelineScroll.bottom + 3.0f }.contains(mouseX, mouseY))) {
+               (rcTimelineScroll.w() > 10.0f && RectF{ rcTimelineScroll.left, rcTimelineScroll.top - 4.0f, rcTimelineScroll.right, rcTimelineScroll.bottom + 4.0f }.contains(mouseX, mouseY))) {
         setMouseCursor(juce::MouseCursor::DraggingHandCursor);
     } else {
         bool overHandle = false, overDraggablePill = false;
@@ -3600,10 +3833,10 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
     if (rcDragOut.contains(x, y)) { return; }
 
     if (tabScroll > 2.0f && rcScrollLeft.contains(x, y)) {
-        tabTarget = std::max(0.0f, tabTarget - 199.5f); repaint(); return;
+        tabTarget = std::max(0.0f, tabTarget - carouselStepPx); repaint(); return;
     }
     if (tabScroll < maxTabScroll - 2.0f && rcScrollRight.contains(x, y)) {
-        tabTarget = std::min(maxTabScroll, tabTarget + 199.5f); repaint(); return;
+        tabTarget = std::min(maxTabScroll, tabTarget + carouselStepPx); repaint(); return;
     }
     auto matchesFilterDown = [&](int eId) -> bool {
         if (activeFilter == 0) return true;
@@ -3676,11 +3909,15 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
             return;
         }
         if (rcTimelineScroll.w() > 10.0f &&
-            RectF{ rcTimelineScroll.left, rcTimelineScroll.top - 4.0f, rcTimelineScroll.right, rcTimelineScroll.bottom + 3.0f }.contains(x, y)) {
+            RectF{ rcTimelineScroll.left, rcTimelineScroll.top - 4.0f, rcTimelineScroll.right, rcTimelineScroll.bottom + 1.5f }.contains(x, y)) {
             dragMode = DragMode::ScrollbarDrag;
             double capDur = std::max(0.5, engine->getCaptureSeconds());
             double frac = std::clamp((x - rcTimelineScroll.left) / std::max(1.0f, rcTimelineScroll.w()), 0.0f, 1.0f);
-            viewStartSec = std::clamp(frac * capDur - viewDurSec * 0.5, 0.0, std::max(0.0, capDur - viewDurSec));
+            if (viewDurSec < capDur - 0.05) {
+                viewStartSec = std::clamp(frac * capDur - viewDurSec * 0.5, 0.0, std::max(0.0, capDur - viewDurSec));
+            } else {
+                engine->setPlayheadSec(frac * capDur);
+            }
             updateActiveCursor();
             repaint();
             return;
@@ -3770,7 +4007,7 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
                 repaint(); return;
             }
         }
-        if (y <= rcStage.top + 24.0f) {
+        if (y <= rcStage.top + 31.0f) {
             double ls0 = 0.0, ls1 = 0.0;
             bool isAudL = false;
             if (engine->getAuditionSpanSec(ls0, ls1, isAudL) && isAudL) {
@@ -3856,6 +4093,29 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
             repaint(); return;
         }
 
+        if (eff == kTapeStop && rcTapeCurveBox.contains(x, y)) {
+            EffectParams ep = engine->getActiveParams(selRegId, eff);
+            if (e.mods.isCommandDown()) {
+                EffectParams def = makeDefaultParams(kTapeStop);
+                ep.dropB = def.dropB; ep.knob1 = def.knob1; ep.knob4 = def.knob4;
+                if (selRegId >= 0) engine->pushUndoSnapshot();
+                engine->updateRegionParams(selRegId, eff, ep);
+                repaint(); return;
+            }
+            auto pts = getTapeCurveHandlePoints(rcTapeCurveBox, ep);
+            int bestH = 1;
+            float bestD = 1e9f;
+            for (int hi = 0; hi < 3; ++hi) {
+                float d = std::hypot(x - pts[static_cast<size_t>(hi)].x, y - pts[static_cast<size_t>(hi)].y);
+                if (d < bestD) { bestD = d; bestH = hi; }
+            }
+            dragMode = DragMode::TapeCurveDrag;
+            dragTapeHandle = bestH;
+            if (selRegId >= 0) engine->pushUndoSnapshot();
+            mouseDrag(e);
+            return;
+        }
+
         for (const auto& s : inspSlots) {
             if (s.rc.contains(x, y)) {
                 EffectParams ep = engine->getActiveParams(selRegId, eff);
@@ -3929,6 +4189,23 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
             setKnobValue(p, activeKnobSlot, nv);
             engine->updateRegionParams(selRegId, eff, p, true);
         }
+    } else if (dragMode == DragMode::TapeCurveDrag && dragTapeHandle >= 0) {
+        int selRegId = engine->getSelectedRegionId();
+        if (effectiveInspectorEffect() == kTapeStop) {
+            float px0 = 0, py0 = 0, pw = 0, ph = 0;
+            computeTapeCurvePlotBounds(rcTapeCurveBox, px0, py0, pw, ph);
+            EffectParams p = engine->getActiveParams(selRegId, kTapeStop);
+            if (dragTapeHandle == 0) {
+                float u = std::clamp((mouseX - px0) / pw, 0.0f, 0.42f);
+                p.dropB = static_cast<int>(std::round(u * 100.0f));
+            } else if (dragTapeHandle == 1) {
+                p.knob1 = std::clamp(1.0f - (mouseY - py0) / ph, 0.04f, 0.96f);
+            } else if (dragTapeHandle == 2) {
+                float spd = std::clamp(1.0f - (mouseY - py0) / ph, 0.0f, 0.42f);
+                p.knob4 = std::clamp(spd / 0.42f, 0.0f, 1.0f);
+            }
+            engine->updateRegionParams(selRegId, kTapeStop, p, true);
+        }
     } else if (dragMode == DragMode::MoveRegion && dragRegionId >= 0) {
         if (std::abs(mouseX - downMouseX) > 3.0f) {
             if (altDragClonePending) {
@@ -3987,7 +4264,11 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
     } else if (dragMode == DragMode::ScrollbarDrag) {
         double capDur = std::max(0.5, engine->getCaptureSeconds());
         double frac = std::clamp((mouseX - rcTimelineScroll.left) / std::max(1.0f, rcTimelineScroll.w()), 0.0f, 1.0f);
-        viewStartSec = std::clamp(frac * capDur - viewDurSec * 0.5, 0.0, std::max(0.0, capDur - viewDurSec));
+        if (viewDurSec < capDur - 0.05) {
+            viewStartSec = std::clamp(frac * capDur - viewDurSec * 0.5, 0.0, std::max(0.0, capDur - viewDurSec));
+        } else {
+            engine->setPlayheadSec(frac * capDur);
+        }
     }
     updateActiveCursor();
     repaint();
@@ -4010,6 +4291,7 @@ void VoxPaintEditor::mouseUp(const juce::MouseEvent& e) {
     dragRegionId = -1;
     dragGroupStarts.clear();
     activeKnobSlot = -1;
+    dragTapeHandle = -1;
     altDragClonePending = false;
     moveUndoPushed = false;
     pressedBtn = 0;
@@ -4061,6 +4343,7 @@ void VoxPaintEditor::mouseUp(const juce::MouseEvent& e) {
     } else if (finishedMode == DragMode::ResizeLeft || finishedMode == DragMode::ResizeRight ||
                finishedMode == DragMode::FadeIn || finishedMode == DragMode::FadeOut ||
                (finishedMode == DragMode::MoveRegion && moved) ||
+               finishedMode == DragMode::TapeCurveDrag ||
                (finishedMode == DragMode::Knob && finishedKnob >= 0)) {
         engine->renderAllLanes();
     }
@@ -4076,6 +4359,16 @@ void VoxPaintEditor::mouseDoubleClick(const juce::MouseEvent& e) {
     if (rcTonePill.contains(pt.x, pt.y))  { processor.setMacroToneFromUi(0.0f); repaint(); return; }
     if (rcWidthPill.contains(pt.x, pt.y)) { processor.setWetWidthNormFromUi(0.5f); repaint(); return; }
     if (rcInspector.contains(pt.x, pt.y) && effectiveInspectorEffect() >= 0) {
+        if (effectiveInspectorEffect() == kTapeStop && rcTapeCurveBox.contains(pt.x, pt.y)) {
+            int selRegId = engine->getSelectedRegionId();
+            EffectParams ep = engine->getActiveParams(selRegId, kTapeStop);
+            EffectParams def = makeDefaultParams(kTapeStop);
+            ep.dropB = def.dropB; ep.knob1 = def.knob1; ep.knob4 = def.knob4;
+            if (selRegId >= 0) engine->pushUndoSnapshot();
+            engine->updateRegionParams(selRegId, kTapeStop, ep);
+            repaint();
+            return;
+        }
         for (const auto& s : inspSlots) {
             if (!s.isDropdown && s.rc.contains(pt.x, pt.y)) {
                 resetInspectorKnobSlot(s.slotId);

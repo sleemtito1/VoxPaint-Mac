@@ -438,7 +438,12 @@ int main(int argc, char** argv) {
         eng.clearAll(true);
         eng.applyRandomSongPreset();
         int fId = eng.addRegion(kJetSweep, 0.9, 1.9);
-        int hId = eng.addRegion(kPanning, 2.5, 3.8);
+        int bvId = eng.addRegion(kBackverb, 2.0, 3.1);
+        if (bvId >= 0) {
+            PaintRegion bPr;
+            if (eng.getRegionById(bvId, bPr)) { bPr.params.dropB = 5; bPr.params.level = 0.90f; eng.updateRegionParams(bvId, kBackverb, bPr.params); }
+        }
+        int hId = eng.addRegion(kPanning, 3.2, 4.1);
         if (hId >= 0) {
             PaintRegion hPr;
             if (eng.getRegionById(hId, hPr)) { hPr.params.knob1 = 0.95f; hPr.params.level = 0.95f; eng.updateRegionParams(hId, kPanning, hPr.params); }
@@ -487,8 +492,22 @@ int main(int argc, char** argv) {
     std::printf("LongSongPresetsCheck regs=%zu\n", longRegs.size());
     if (longRegs.size() < 5 || longRegs.size() > 14) return 6;
 
-    // Trigger timer callback so view fits 60s track cleanly before snapshot
+    // Select a TapeStop region + zoom stage partway so snap2 previews the 3-dot Curve Editor and zoomed Top Minimap thumb
+    int tsPreviewId = eng.addRegion(kTapeStop, 4.2, 6.2);
+    if (tsPreviewId >= 0) {
+        EffectParams tsp = makeDefaultParams(kTapeStop);
+        tsp.dropB = 12; tsp.knob1 = 0.62f; tsp.knob4 = 0.16f;
+        eng.updateRegionParams(tsPreviewId, kTapeStop, tsp);
+        eng.setSelectedRegionId(tsPreviewId);
+    }
     if (auto* tm = dynamic_cast<juce::Timer*>(ed.get())) tm->timerCallback();
+    {
+        auto dummyDev = juce::Desktop::getInstance().getMainMouseSource();
+        juce::MouseEvent ev(dummyDev, juce::Point<float>(320.0f, 300.0f), juce::ModifierKeys(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                            ed.get(), ed.get(), juce::Time::getCurrentTime(), juce::Point<float>(320.0f, 300.0f), juce::Time::getCurrentTime(), 1, false);
+        juce::MouseWheelDetails wd{}; wd.deltaY = 2.5f;
+        ed->mouseWheelMove(ev, wd);
+    }
     juce::Image snap2 = ed->createComponentSnapshot(ed->getLocalBounds(), true, snapScale);
     juce::File out2 = juce::File::getCurrentWorkingDirectory().getChildFile("juce_preview_long.png");
     out2.deleteFile();
@@ -736,11 +755,35 @@ int main(int argc, char** argv) {
         scProc.reset();
         if (negCorr > -0.4f) return 105;
 
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f\n",
+        // Interactive 3-point TapeStop Curve verification (math + audible DSP output change)
+        EffectParams tpA = makeDefaultParams(kTapeStop);
+        tpA.dropB = 20; tpA.knob1 = 0.85f; tpA.knob4 = 0.0f;
+        EffectParams tpB = makeDefaultParams(kTapeStop);
+        tpB.dropB = 0; tpB.knob1 = 0.22f; tpB.knob4 = 0.55f;
+        double holdSpd = evalTapeStopCurve(tpA, 0.15);
+        double midSpdA = evalTapeStopCurve(tpA, 0.60);
+        double midSpdB = evalTapeStopCurve(tpB, 0.50);
+        double endSpdB = evalTapeStopCurve(tpB, 1.00);
+        if (std::abs(holdSpd - 1.0) > 1e-6 || midSpdA <= midSpdB + 0.15 || endSpdB < 0.20) return 106;
+
+        eng2.clearAll();
+        int tsDspId = eng2.addRegion(kTapeStop, 0.20, 1.20);
+        eng2.updateRegionParams(tsDspId, kTapeStop, tpA);
+        eng2.renderAllLanes();
+        std::vector<float> pkLA, pkRA, pkLB, pkRB;
+        eng2.getStereoWetLanePeaks(kTapeStop, 0.20, 1.20, 32, pkLA, pkRA);
+        eng2.updateRegionParams(tsDspId, kTapeStop, tpB);
+        eng2.renderAllLanes();
+        eng2.getStereoWetLanePeaks(kTapeStop, 0.20, 1.20, 32, pkLB, pkRB);
+        float tsDiffSum = 0.0f;
+        for (size_t i = 0; i < pkLA.size() && i < pkLB.size(); ++i) tsDiffSum += std::abs(pkLA[i] - pkLB[i]);
+        if (tsDiffSum < 0.05f) return 107;
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
                     tailActive, tailMuted, midRampPeak, postRampPeak,
                     maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size(),
-                    qCnt, preQStart, scLvlNow, posCorr, negCorr);
+                    qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

@@ -103,6 +103,7 @@ private:
     bool showHelpModal = false;
     bool showSettingsModal = false;
     bool dragOutTriggered = false;
+    bool makingExport = false;
     bool brushOsCursorHidden = false;
     bool editorInteractiveReady = false;
 #ifdef _WIN32
@@ -143,11 +144,14 @@ private:
     double viewStartSec = 0.0;
     double viewDurSec = 10.0;
 
-    enum class DragMode { None = 0, PaintNew, MoveRegion, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, ScrubPlayhead, BpmDrag, MasterWetDrag, MasterOutDrag, MasterToneDrag, MasterWidthDrag, PanView, ScrollbarDrag };
+    enum class DragMode { None = 0, PaintNew, MoveRegion, ResizeLeft, ResizeRight, FadeIn, FadeOut, Knob, TapeCurveDrag, ScrubPlayhead, BpmDrag, MasterWetDrag, MasterOutDrag, MasterToneDrag, MasterWidthDrag, PanView, ScrollbarDrag };
     DragMode dragMode = DragMode::None;
     int dragRegionId = -1;
     int activeKnobSlot = -1;
     int hoverKnobSlot = -1;
+    int dragTapeHandle = -1;
+    int hoverTapeHandle = -1;
+    float carouselStepPx = 252.0f;
     double dragAnchorSec = 0.0;
     double dragCurSec = 0.0;
     double origStartSec = 0.0;
@@ -185,7 +189,7 @@ private:
     RectF rcTabStars[kNumEffects]{};
     RectF rcCarouselDots[kNumEffects]{};
     RectF rcStage{}, rcMeterBox{}, rcZoomOut{}, rcZoomIn{}, rcZoomFit{}, rcTimelineScroll{}, rcSurpriseBtn{}, rcPaintAllBtn{};
-    RectF rcInspector{}, rcMoreBtn{}, rcMuteBtn{}, rcLockBtn{}, rcWetBtn{}, rcHearBtn{}, rcDupBtn{}, rcDelBtn{};
+    RectF rcInspector{}, rcTapeCurveBox{}, rcMoreBtn{}, rcMuteBtn{}, rcLockBtn{}, rcWetBtn{}, rcHearBtn{}, rcDupBtn{}, rcDelBtn{};
     std::unique_ptr<juce::FileChooser> presetChooser;
     std::unique_ptr<juce::FileChooser> exportChooser;
     std::vector<std::pair<double, double>> cachedWordBounds;
@@ -227,6 +231,7 @@ private:
     void drawPaintbrush(juce::Graphics& g, float bx, float by, uint32_t rgb);
     void drawKnob(juce::Graphics& g, const InspectorSlot& slot, uint32_t accentRGB);
     void drawKnobValuePill(juce::Graphics& g, const InspectorSlot& slot, int eff, uint32_t accentRGB);
+    void drawTapeStopCurveEditor(juce::Graphics& g, const EffectParams& p, uint32_t accentRGB);
     void drawDropdownPill(juce::Graphics& g, const InspectorSlot& slot, uint32_t accentRGB);
     void drawTextFit(juce::Graphics& g, const juce::String& text, const RectF& r, float fontPx,
                      bool bold, juce::Colour col, juce::Justification just = juce::Justification::centred);

@@ -517,6 +517,18 @@ inline int findUpstreamChainSourceIdx(const std::vector<PaintRegion>& allRegs, i
     return bestIdx;
 }
 
+inline double evalTapeStopCurve(const EffectParams& p, double u01) {
+    double u = std::clamp(u01, 0.0, 1.0);
+    double hold = static_cast<double>(std::clamp(p.dropB, 0, 42)) * 0.01;
+    double endFloor = std::clamp(static_cast<double>(p.knob4), 0.0, 1.0) * 0.42;
+    if (u <= hold) return 1.0;
+    double s = (u - hold) / std::max(0.05, 1.0 - hold);
+    double midY = std::clamp(static_cast<double>(p.knob1), 0.04, 0.96);
+    double midRatio = std::clamp((midY - endFloor) / std::max(0.08, 1.0 - endFloor), 0.04, 0.96);
+    double powerExp = std::clamp(std::log(1.0 - midRatio) / std::log(0.5), 0.14, 7.5);
+    return std::clamp(endFloor + (1.0 - endFloor) * (1.0 - std::pow(s, powerExp)), endFloor, 1.0);
+}
+
 inline EffectParams makeDefaultParams(int effectId) {
     EffectParams p;
     switch (effectId) {
@@ -539,8 +551,8 @@ inline EffectParams makeDefaultParams(int effectId) {
             p.knob1 = 0.76f; p.knob2 = 0.65f; p.knob3 = 0.62f; p.knob4 = 0.30f; p.level = 0.80f;
             break;
         case kTapeStop:
-            p.dropA = 1;
-            p.knob1 = 0.58f; p.knob2 = 0.68f; p.knob3 = 0.22f; p.level = 0.88f;
+            p.dropA = 1; p.dropB = 8;
+            p.knob1 = 0.56f; p.knob2 = 0.68f; p.knob3 = 0.22f; p.knob4 = 0.0f; p.level = 0.88f;
             break;
         case kDoubler:
             p.knob1 = 0.68f; p.knob2 = 0.45f; p.knob3 = 0.72f; p.knob4 = 0.25f; p.level = 0.82f;
@@ -4434,7 +4446,7 @@ private:
         if (eff == kBackverb)   { p.dropA = static_cast<int>(nextU() % 4); p.dropB = ((nextU() % 3) == 0) ? static_cast<int>(4 + (nextU() % 6)) : 0; }
         if (eff == kStutterVox) { p.dropA = static_cast<int>(1 + (nextU() % 4)); p.dropB = static_cast<int>(1 + (nextU() % 5)); }
         if (eff == kThrowVox)   { p.dropA = static_cast<int>(1 + (nextU() % 5)); }
-        if (eff == kTapeStop)   { p.dropA = static_cast<int>(nextU() % 3); }
+        if (eff == kTapeStop)   { p.dropA = static_cast<int>(nextU() % 3); p.dropB = static_cast<int>(nextU() % 18); p.knob1 = rf(0.28f, 0.80f); p.knob4 = ((nextU() % 4) == 0) ? rf(0.08f, 0.36f) : 0.0f; }
         if (eff == kChop)       { p.dropA = static_cast<int>(nextU() % 4); p.dropB = static_cast<int>(1 + (nextU() % 4)); }
         if (eff == kRise)       { p.dropA = static_cast<int>(nextU() % 3); }
         if (eff == kWarp)       { p.dropA = static_cast<int>(nextU() % 3); }
@@ -5197,28 +5209,34 @@ private:
                 }
 
                 case kTapeStop: {
-                    // Magnetic Tape Braking now respects `Speed` (`dropA`: 1/8, 1/4, 1/2, 1 BAR) + Curve + Flutter + Warm LPF!
+                    // Interactive 3-point Magnetic Tape Braking: Speed (dropA), Start Hold (dropB), Mid Curve (knob1), End Floor (knob4), Tone, Wobble!
                     double speedBeats = kTapeLens[std::clamp(reg.params.dropA, 0, 3)].beatsOrMult * 4.0;
                     double speedSec = (60.0 / curBpm) * speedBeats;
                     size_t stopSpan = std::min(len, std::max<size_t>(256, static_cast<size_t>(speedSec * synthSr)));
                     double readIdx = static_cast<double>(s0);
-                    double curve = 0.72 + reg.params.knob1 * 2.2;
+                    double endFloor = std::clamp(static_cast<double>(reg.params.knob4), 0.0, 1.0) * 0.42;
                     float wob = reg.params.knob3 * 0.055f;
                     std::vector<float> wetL(len, 0.0f), wetR(len, 0.0f);
                     Biquad dynLpL, dynLpR;
                     size_t edge = std::min<size_t>(len / 12, static_cast<size_t>(0.015 * synthSr));
+                    size_t endTail = std::min<size_t>(len / 6, static_cast<size_t>(0.035 * synthSr));
                     for (size_t i = 0; i < len; ++i) {
                         double p = static_cast<double>(i) / static_cast<double>(stopSpan);
-                        double speed = (p < 1.0) ? std::max(0.0, 1.0 - std::pow(p, curve)) : 0.0;
+                        double speed = (p < 1.0) ? evalTapeStopCurve(reg.params, p) : endFloor;
                         double flutter = 1.0 + wob * std::sin(2.0 * kPi * 6.5 * (double(i) / synthSr));
                         float env = (i < edge) ? float(i) / edge : 1.0f;
-                        float fadeEnd = (p < 1.0) ? static_cast<float>(std::min(1.0, (1.0 - p) * 9.0)) : 0.0f;
+                        float fadeEnd = 1.0f;
+                        if (endFloor < 0.015) {
+                            fadeEnd = (p < 1.0) ? static_cast<float>(std::min(1.0, (1.0 - p) * 9.0)) : 0.0f;
+                        } else if (len > endTail && i >= len - endTail) {
+                            fadeEnd = static_cast<float>(len - i) / static_cast<float>(std::max<size_t>(1, endTail));
+                        }
                         float sL = cubicHermite(chInL.data(), total, readIdx) * fadeEnd * env;
                         float sR = cubicHermite(chInR.data(), total, readIdx) * fadeEnd * env;
 
                         if ((i & 31) == 0) {
                             double baseFc = 550.0 + reg.params.knob2 * 13500.0;
-                            double sweepFc = 260.0 + baseFc * std::pow(speed, 1.35);
+                            double sweepFc = 260.0 + baseFc * std::pow(std::max(0.0, speed), 1.35);
                             dynLpL.setLowPass(synthSr, sweepFc);
                             dynLpR.setLowPass(synthSr, sweepFc);
                         }
