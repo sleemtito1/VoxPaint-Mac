@@ -167,6 +167,8 @@ private:
     float downMouseX = 0.0f, downMouseY = 0.0f;
     float lastDragX = -1.0f;
 
+    double lastScrubMs = 0.0;
+    float lastScrubX = -100.0f;
     float hitFlash = 0.0f;
     float hitFlashX = 0.0f;
     float defaultSavedFlash = 0.0f;
@@ -188,7 +190,7 @@ private:
     RectF rcTabs[kNumEffects]{};
     RectF rcTabStars[kNumEffects]{};
     RectF rcCarouselDots[kNumEffects]{};
-    RectF rcStage{}, rcMeterBox{}, rcZoomOut{}, rcZoomIn{}, rcZoomFit{}, rcTimelineScroll{}, rcSurpriseBtn{}, rcPaintAllBtn{};
+    RectF rcStage{}, rcMeterBox{}, rcZoomOut{}, rcZoomIn{}, rcZoomFit{}, rcTimelineScroll{}, rcSurpriseBtn{}, rcPaintAllBtn{}, rcPaintEndsBtn{};
     RectF rcInspector{}, rcTapeCurveBox{}, rcMoreBtn{}, rcMuteBtn{}, rcLockBtn{}, rcWetBtn{}, rcHearBtn{}, rcDupBtn{}, rcDelBtn{};
     std::unique_ptr<juce::FileChooser> presetChooser;
     std::unique_ptr<juce::FileChooser> exportChooser;

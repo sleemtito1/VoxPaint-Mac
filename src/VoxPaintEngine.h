@@ -852,6 +852,10 @@ public:
             maxFrames = static_cast<size_t>(kMaxCaptureSeconds * sampleRate);
             capL.assign(maxFrames, 0.0f);
             capR.assign(maxFrames, 0.0f);
+            listenPreL.assign(kListenPreRollFrames, 0.0f);
+            listenPreR.assign(kListenPreRollFrames, 0.0f);
+            listenPreW = 0;
+            listenPreCount = 0;
             for (int i = 0; i < kNumEffects; ++i) {
                 laneL[i].clear();
                 laneR[i].clear();
@@ -860,6 +864,9 @@ public:
             }
             dryOverview.clear();
             dryOverviewR.clear();
+            dryPartOverview.clear();
+            wetSumOverview.clear();
+            unityMixOverview.clear();
             capturedFrames.store(0);
             playhead.store(0);
             liveState.init(sampleRate);
@@ -956,6 +963,7 @@ public:
             s.pumpMode = pumpMode.load();
             s.autoDuck = autoDuckAmount.load();
             s.smartGate = smartGateAmount.load();
+            s.deBreath = deBreathAmount.load();
             s.chainOverlap = chainOverlapFx.load();
             s.wetLowCut = wetLowCut.load();
             s.autoGainMatch = autoGainMatch.load();
@@ -979,6 +987,7 @@ public:
             pumpMode.store(d.pumpMode);
             autoDuckAmount.store(d.autoDuck);
             smartGateAmount.store(d.smartGate);
+            deBreathAmount.store(d.deBreath);
             chainOverlapFx.store(d.chainOverlap);
             wetLowCut.store(d.wetLowCut);
             autoGainMatch.store(d.autoGainMatch);
@@ -1051,6 +1060,9 @@ public:
 
     void setSmartGateAmount(float v) { smartGateAmount.store(std::clamp(v, 0.0f, 1.0f)); }
     float getSmartGateAmount() const { return smartGateAmount.load(); }
+
+    void setDeBreathAmount(float v) { deBreathAmount.store(std::clamp(v, 0.0f, 1.0f)); }
+    float getDeBreathAmount() const { return deBreathAmount.load(); }
 
     void setPresetGenre(int g) { presetGenre.store(std::clamp(g, 0, 5)); }
     int getPresetGenre() const { return presetGenre.load(); }
@@ -1145,6 +1157,15 @@ public:
 
     double trimLeadingSilence(float thresh = 0.015f) {
         WinLockGuard lock(dataMutex);
+        double trimSec = trimLeadingSilenceLocked(thresh);
+        if (trimSec > 0.0) {
+            rebuildDryOverviewLocked();
+            renderAllLanesLocked();
+        }
+        return trimSec;
+    }
+
+    double trimLeadingSilenceLocked(float thresh = 0.015f) {
         size_t total = capturedFrames.load();
         if (total < static_cast<size_t>(0.25 * sampleRate) || capL.size() < total) return 0.0;
         size_t firstAudible = total;
@@ -1181,8 +1202,6 @@ public:
         regions = std::move(shifted);
         playhead.store(0);
         stopAudition();
-        rebuildDryOverviewLocked();
-        renderAllLanesLocked();
         return trimSec;
     }
 
@@ -1194,10 +1213,28 @@ public:
 
     void setAutoCaptureOnPlay(bool a) { autoCaptureOnPlay.store(a); }
     bool isAutoCaptureOnPlay() const { return autoCaptureOnPlay.load(); }
+    bool isListenArmed() const { return listenArmed.load() && !capturing.load(); }
+    bool isHostTransportSeen() const { return hostTransportSeen.load(); }
+    void setListenArmed(bool a) { listenArmed.store(a); }
+
+    void toggleListen(bool directIfStandalone = true) {
+        if (capturing.load()) {
+            stopCapture();
+            listenArmed.store(false);
+            return;
+        }
+        if (autoCaptureOnPlay.load() && (hostTransportSeen.load() || !directIfStandalone)) {
+            listenArmed.store(!listenArmed.load());
+        } else {
+            listenArmed.store(false);
+            startCapture();
+        }
+    }
 
     bool consumePendingFinalizeCapture() {
         if (pendingFinalizeCapture.exchange(false)) {
             WinLockGuard lock(dataMutex);
+            (void)trimLeadingSilenceLocked(0.010f);
             rebuildDryOverviewLocked();
             renderAllLanesLocked();
             return true;
@@ -1216,6 +1253,7 @@ public:
     int getCaptureStartBar() const { return captureStartBar.load(); }
 
     void updateHostContext(double hostBpm, bool hasBpm, double projectTimeMusic, bool hasTimeMusic, bool hostPlaying) {
+        if (hasBpm || hasTimeMusic || hostPlaying) hostTransportSeen.store(true);
         bool prevHost = lastHostPlaying.load();
         if (syncHostBpm.load() && hasBpm && hostBpm >= 40.0 && hostBpm <= 240.0) {
             double prevB = bpm.exchange(hostBpm);
@@ -1246,19 +1284,13 @@ public:
             }
         }
         if (autoCaptureOnPlay.load()) {
-            if (hostPlaying && !prevHost && !capturing.load() && capturedFrames.load() == 0 && !capL.empty()) {
-                playhead.store(0);
-                auditioning.store(false);
-                playing.store(false);
-                if (hasTimeMusic && projectTimeMusic >= 0.0) {
-                    captureStartBar.store(std::max(1, static_cast<int>(std::floor(projectTimeMusic / 4.0)) + 1));
-                }
-                capturing.store(true);
-                autoCapStarted.store(true);
-            } else if (!hostPlaying && prevHost && capturing.load() && autoCapStarted.load()) {
+            if (!hostPlaying && prevHost && capturing.load() && autoCapStarted.load()) {
                 capturing.store(false);
                 autoCapStarted.store(false);
-                pendingFinalizeCapture.store(true);
+                if (capturedFrames.load() > 0) {
+                    listenArmed.store(false);
+                    pendingFinalizeCapture.store(true);
+                }
             }
         }
         lastHostPlaying.store(hostPlaying);
@@ -1283,6 +1315,9 @@ public:
         selectedRegionId.store(-1);
         dryOverview.clear();
         dryOverviewR.clear();
+        dryPartOverview.clear();
+        wetSumOverview.clear();
+        unityMixOverview.clear();
         for (int i = 0; i < kNumEffects; ++i) {
             laneL[i].clear();
             laneR[i].clear();
@@ -1291,11 +1326,15 @@ public:
         }
         auditioning.store(false);
         playing.store(false);
+        autoCapStarted.store(false);
+        listenArmed.store(false);
         capturing.store(true);
     }
 
     void stopCapture() {
         capturing.store(false);
+        autoCapStarted.store(false);
+        listenArmed.store(false);
         WinLockGuard lock(dataMutex);
         rebuildDryOverviewLocked();
         renderAllLanesLocked();
@@ -1353,6 +1392,24 @@ public:
     void stopAudition() {
         auditioning.store(false);
         auditionLoop.store(false);
+    }
+
+    bool scrubAtSec(double sec, double spanSec = 0.22) {
+        size_t total = capturedFrames.load();
+        if (total == 0 || sampleRate <= 1.0) return false;
+        double dur = static_cast<double>(total) / sampleRate;
+        double t0 = std::clamp(sec - 0.02, 0.0, std::max(0.0, dur - 0.05));
+        double t1 = std::clamp(t0 + std::clamp(spanSec, 0.06, 0.65), t0 + 0.04, dur);
+        audStart = static_cast<size_t>(t0 * sampleRate);
+        audEnd   = static_cast<size_t>(t1 * sampleRate);
+        if (audEnd <= audStart) return false;
+        audEffect = -1;
+        playhead.store(audStart);
+        playing.store(false);
+        capturing.store(false);
+        auditionLoop.store(false);
+        auditioning.store(true);
+        return true;
     }
 
     bool isCapturing() const { return capturing.load(); }
@@ -1787,6 +1844,65 @@ public:
             }
         };
 
+        if (!capturing.load() && autoCaptureOnPlay.load() && listenArmed.load() &&
+            lastHostPlaying.load() && !capL.empty() && !playing.load() && !auditioning.load()) {
+            float inPeak = 0.0f;
+            for (int i = 0; i < numSamples; ++i) {
+                float a = std::max(std::abs(inL[i]), std::abs(srcR[i]));
+                if (a > inPeak) inPeak = a;
+            }
+            if (inPeak >= 0.0045f) {
+                WinTryLock dlock(dataMutex);
+                if (dlock.owns_lock()) {
+                    double hm = lastHostMusic.load();
+                    if (hm >= 0.0) {
+                        double preSec = static_cast<double>(std::min<size_t>(listenPreCount, kListenPreRollFrames)) / std::max(8000.0, sampleRate);
+                        double adjHm = std::max(0.0, hm - preSec * (bpm.load() / 60.0));
+                        captureStartBar.store(std::max(1, static_cast<int>(std::floor(adjHm / 4.0)) + 1));
+                    }
+                    size_t preMax = std::min<size_t>(maxFrames / 4, std::min<size_t>(listenPreCount, static_cast<size_t>(0.085 * sampleRate)));
+                    size_t bufSz = listenPreL.size();
+                    size_t preN = (bufSz >= kListenPreRollFrames) ? preMax : 0u;
+                    if (preN > 0) {
+                        size_t startIdx = (listenPreW + bufSz - preN) % bufSz;
+                        for (size_t k = 0; k < preN; ++k) {
+                            size_t ri = (startIdx + k) % bufSz;
+                            capL[k] = listenPreL[ri];
+                            capR[k] = listenPreR[ri];
+                        }
+                    }
+                    capturedFrames.store(preN);
+                    playhead.store(preN);
+                    regions.clear();
+                    undoStack.clear();
+                    redoStack.clear();
+                    selectedRegionId.store(-1);
+                    dryOverview.clear();
+                    dryOverviewR.clear();
+                    dryPartOverview.clear();
+                    wetSumOverview.clear();
+                    unityMixOverview.clear();
+                    for (int e = 0; e < kNumEffects; ++e) {
+                        laneL[e].clear();
+                        laneR[e].clear();
+                        wetOverview[e].clear();
+                        wetOverviewR[e].clear();
+                    }
+                    autoCapStarted.store(true);
+                    capturing.store(true);
+                }
+            }
+        }
+
+        if (!capturing.load() && listenPreL.size() == kListenPreRollFrames) {
+            for (int i = 0; i < numSamples; ++i) {
+                listenPreL[listenPreW] = inL[i];
+                listenPreR[listenPreW] = srcR[i];
+                listenPreW = (listenPreW + 1u) % kListenPreRollFrames;
+            }
+            listenPreCount = std::min<size_t>(kListenPreRollFrames, listenPreCount + static_cast<size_t>(numSamples));
+        }
+
         if (capturing.load()) {
             size_t cur = capturedFrames.load();
             if (cur == 0 && lastHostMusic.load() >= 0.0) {
@@ -1852,10 +1968,22 @@ public:
                 float muteGain = (lock.owns_lock() && pos < dryMuteGain.size()) ? dryMuteGain[pos] : 1.0f;
                 float l = capL[pos] * muteGain * dryScale;
                 float r = capR[pos] * muteGain * dryScale;
-                if (lock.owns_lock() && eff >= 0 && eff < kNumEffects && pos < laneL[eff].size()) {
+                if (lock.owns_lock()) {
                     float pg = pumpGainForFrame(pos) * nextSidechainDuck(i);
-                    float awL = laneL[eff][pos] * pg;
-                    float awR = laneR[eff][pos] * pg;
+                    float awL = 0.0f, awR = 0.0f;
+                    if (eff >= 0 && eff < kNumEffects) {
+                        if (pos < laneL[eff].size()) {
+                            awL = laneL[eff][pos] * pg;
+                            awR = laneR[eff][pos] * pg;
+                        }
+                    } else {
+                        for (int e = 0; e < kNumEffects; ++e) {
+                            if (pos < laneL[e].size()) {
+                                awL += laneL[e][pos] * pg;
+                                awR += laneR[e][pos] * pg;
+                            }
+                        }
+                    }
                     applyWetStereoWidth(awL, awR, wWidth);
                     l += awL * wetScale * slotXfade;
                     r += awR * wetScale * slotXfade;
@@ -2659,6 +2787,37 @@ public:
         }
     }
 
+    void getClipPeaks(double viewStartSec, double viewEndSec, int numBins,
+                      float wetScale, float dryScale, float outTrimLin,
+                      std::vector<float>& outPeaks) const {
+        outPeaks.assign(static_cast<size_t>(std::max(0, numBins)), 0.0f);
+        if (numBins <= 0 || viewEndSec <= viewStartSec) return;
+        WinLockGuard lock(dataMutex);
+        if (unityMixOverview.empty() || dryPartOverview.size() != unityMixOverview.size()) return;
+        size_t nOv = unityMixOverview.size();
+        double dur = static_cast<double>(capturedFrames.load()) / std::max(1.0, sampleRate);
+        double binSec = kOverviewBinSec;
+        bool useUnityExact = (wetScale >= 0.94f && dryScale >= 0.94f);
+        for (int b = 0; b < numBins; ++b) {
+            double t0 = viewStartSec + (viewEndSec - viewStartSec) * (double(b) / numBins);
+            double t1 = viewStartSec + (viewEndSec - viewStartSec) * (double(b + 1) / numBins);
+            if (t1 < 0.0 || t0 > dur) continue;
+            size_t i0 = static_cast<size_t>(std::max(0.0, t0) / binSec);
+            size_t i1 = static_cast<size_t>(std::min(dur, t1) / binSec);
+            if (i1 <= i0) i1 = i0 + 1;
+            float pk = 0.0f;
+            for (size_t k = i0; k < i1 && k < nOv; ++k) {
+                float raw = useUnityExact
+                    ? unityMixOverview[k]
+                    : std::min(dryPartOverview[k] * dryScale + wetSumOverview[k] * wetScale,
+                               unityMixOverview[k] * std::max(wetScale, dryScale) +
+                               dryPartOverview[k] * std::abs(dryScale - wetScale));
+                if (raw > pk) pk = raw;
+            }
+            outPeaks[static_cast<size_t>(b)] = pk * outTrimLin;
+        }
+    }
+
     void renderAllLanes() {
         WinLockGuard lock(dataMutex);
         renderAllLanesLocked();
@@ -2812,6 +2971,63 @@ public:
         renderAllLanesLocked();
     }
 
+    int applyEffectToPhraseEnds(int effectId) {
+        WinLockGuard lock(dataMutex);
+        size_t total = capturedFrames.load();
+        if (total == 0 || effectId < 0 || effectId >= kNumEffects) return 0;
+        std::vector<std::pair<double, double>> phrases;
+        detectAllWordsLocked(phrases, false);
+        if (phrases.empty()) return 0;
+
+        undoStack.push_back(regions);
+        redoStack.clear();
+
+        double minGapForEnd = 0.14;
+        double binSec = 0.012;
+        size_t binFrames = std::max<size_t>(128, static_cast<size_t>(binSec * sampleRate));
+        int added = 0;
+        for (size_t pi = 0; pi < phrases.size(); ++pi) {
+            double p0 = phrases[pi].first;
+            double p1 = phrases[pi].second;
+            bool hasPauseAfter = (pi + 1 == phrases.size()) || ((phrases[pi + 1].first - p1) >= minGapForEnd);
+            if (!hasPauseAfter) continue;
+
+            double e0 = p0;
+            if ((p1 - p0) > 0.92) {
+                double lookA = std::max(p0 + 0.12, p1 - 1.12);
+                double lookB = std::max(lookA + 0.04, p1 - 0.22);
+                size_t b0 = static_cast<size_t>(lookA / binSec);
+                size_t b1 = static_cast<size_t>(lookB / binSec);
+                size_t numBins = (total + binFrames - 1) / binFrames;
+                b0 = std::min(b0, numBins > 0 ? numBins - 1 : 0);
+                b1 = std::min(b1, numBins > 0 ? numBins - 1 : 0);
+                size_t minB = b0;
+                float minE = 1e9f;
+                for (size_t b = b0; b <= b1; ++b) {
+                    size_t s0 = b * binFrames;
+                    size_t s1 = std::min(total, s0 + binFrames);
+                    float pk = 0.0f;
+                    for (size_t s = s0; s < s1; s += 4) pk = std::max(pk, std::max(std::abs(capL[s]), std::abs(capR[s])));
+                    if (pk < minE) { minE = pk; minB = b; }
+                }
+                e0 = std::clamp(static_cast<double>(minB) * binSec, std::max(p0, p1 - 1.15), std::max(p0, p1 - 0.24));
+            }
+            if (p1 - e0 < 0.14) e0 = std::max(p0, p1 - 0.45);
+            PaintRegion r;
+            r.id = nextRegionId++;
+            r.effectId = effectId;
+            r.startSec = e0;
+            r.endSec = p1;
+            r.params = defaultParams[effectId];
+            regions.push_back(r);
+            selectedRegionId.store(r.id);
+            ++added;
+        }
+        if (added > 0) renderAllLanesLocked();
+        else if (!undoStack.empty()) undoStack.pop_back();
+        return added;
+    }
+
     bool loadStereoBuffer(const float* srcL, const float* srcR, size_t srcFrames, double sr, bool keepRegions = false) {
         if (!srcL || !srcR || srcFrames == 0 || sr < 8000.0) return false;
         WinLockGuard lock(dataMutex);
@@ -2829,6 +3045,7 @@ public:
             }
         }
         capturing.store(false);
+        listenArmed.store(false);
         playing.store(false);
         auditioning.store(false);
         double newDur = static_cast<double>(dstFrames) / std::max(1.0, sampleRate);
@@ -3134,7 +3351,7 @@ public:
             const uint8_t* b = static_cast<const uint8_t*>(p);
             out.insert(out.end(), b, b + n);
         };
-        uint32_t magic = 0x56503037u; // VP07 (backward-compat VP01..VP06 readers)
+        uint32_t magic = 0x56503038u; // VP08 (backward-compat VP01..VP07 readers)
         appendBytes(&magic, 4);
         uint32_t flags = 0;
         if (syncHostBpm.load())         flags |= 1u << 0;
@@ -3173,6 +3390,7 @@ public:
         float wWidth = wetWidth.load();
         int32_t uiW = savedUiWidth.load();
         int32_t uiH = savedUiHeight.load();
+        float deBr = deBreathAmount.load();
         appendBytes(&b, 8);
         appendBytes(&recSr, 8);
         appendBytes(&wet, 4);
@@ -3190,6 +3408,7 @@ public:
         appendBytes(&wWidth, 4);
         appendBytes(&uiW, 4);
         appendBytes(&uiH, 4);
+        appendBytes(&deBr, 4);
 
         uint32_t numEff = kNumEffects;
         appendBytes(&numEff, 4);
@@ -3281,16 +3500,18 @@ public:
         }
 
         if (magic != 0x56503032u && magic != 0x56503033u && magic != 0x56503034u &&
-            magic != 0x56503035u && magic != 0x56503036u && magic != 0x56503037u) return false;
-        const bool isV3Plus = (magic >= 0x56503033u && magic <= 0x56503037u);
-        const bool isV4Plus = (magic >= 0x56503034u && magic <= 0x56503037u);
-        const bool isV5Plus = (magic >= 0x56503035u && magic <= 0x56503037u);
-        const bool isV6     = (magic >= 0x56503036u && magic <= 0x56503037u);
-        const bool isV7     = (magic == 0x56503037u);
+            magic != 0x56503035u && magic != 0x56503036u && magic != 0x56503037u &&
+            magic != 0x56503038u) return false;
+        const bool isV3Plus = (magic >= 0x56503033u && magic <= 0x56503038u);
+        const bool isV4Plus = (magic >= 0x56503034u && magic <= 0x56503038u);
+        const bool isV5Plus = (magic >= 0x56503035u && magic <= 0x56503038u);
+        const bool isV6     = (magic >= 0x56503036u && magic <= 0x56503038u);
+        const bool isV7     = (magic >= 0x56503037u && magic <= 0x56503038u);
+        const bool isV8Plus = (magic == 0x56503038u);
         uint32_t flags = 0, fMask = 0u;
         int32_t snMode = 0, stBar = 1, selId = -1, genre = 0, mKey = 0, mScale = 0, pMode = 0, uiW = 900, uiH = 620;
         double b = 140.0, recSr = 44100.0;
-        float wet = 1.0f, dry = 1.0f, trimN = 12.0f / 18.0f, duck = 0.0f, gate = 0.0f, pDepth = 0.55f, mTone = 0.0f, wWidth = 1.0f;
+        float wet = 1.0f, dry = 1.0f, trimN = 12.0f / 18.0f, duck = 0.0f, gate = 0.0f, pDepth = 0.55f, mTone = 0.0f, wWidth = 1.0f, deBr = 0.0f;
         if (!readBytes(&flags, 4) || !readBytes(&snMode, 4) || !readBytes(&stBar, 4) || !readBytes(&selId, 4)) return false;
         if (!readBytes(&b, 8) || !readBytes(&recSr, 8) || !readBytes(&wet, 4) || !readBytes(&dry, 4) || !readBytes(&trimN, 4)) return false;
         if (isV3Plus && !readBytes(&duck, 4)) return false;
@@ -3298,6 +3519,7 @@ public:
         if (isV5Plus && (!readBytes(&mKey, 4) || !readBytes(&mScale, 4) || !readBytes(&pMode, 4) || !readBytes(&pDepth, 4))) return false;
         if (isV6     && (!readBytes(&mTone, 4) || !readBytes(&fMask, 4))) return false;
         if (isV7     && (!readBytes(&wWidth, 4) || !readBytes(&uiW, 4) || !readBytes(&uiH, 4))) return false;
+        if (isV8Plus && !readBytes(&deBr, 4)) return false;
 
         uint32_t numEff = 0;
         if (!readBytes(&numEff, 4)) return false;
@@ -3424,6 +3646,7 @@ public:
         liveFxEnabled.store(isV6 ? ((flags & (1u << 11)) != 0) : false);
         wetLowCut.store((flags & (1u << 13)) != 0);
         autoGainMatch.store(isV7 ? ((flags & (1u << 14)) != 0) : false);
+        deBreathAmount.store(isV8Plus ? std::clamp(deBr, 0.0f, 1.0f) : 0.0f);
         snapMode.store(std::clamp<int>(snMode, 0, 3));
         captureStartBar.store(std::max<int>(1, stBar));
         masterWetMix.store(std::clamp(wet, 0.0f, 1.0f));
@@ -3446,6 +3669,7 @@ public:
         if (autoPersistFavorites.load()) {
             loadFavoritesMaskOnly(getFavoritesPath());
         }
+        listenArmed.store(decL.empty());
 
         WinLockGuard lock(dataMutex);
         if (capL.empty()) prepare(sampleRate);
@@ -3747,6 +3971,11 @@ public:
         int32_t uiHeightVal = 620;
     };
 
+    struct UserDefaultsV3 {
+        UserDefaultsV2 v2{};
+        float deBreathVal = 0.0f;
+    };
+
     struct UserPrefsV2 {
         uint32_t magic = 0x56504632u; // VPF2
         uint32_t favMaskVal = 0u;
@@ -3810,9 +4039,10 @@ public:
     }
 
     bool saveUserDefaultsToPath(const std::filesystem::path& p) const {
-        UserDefaultsV2 d2{};
+        UserDefaultsV3 d3{};
+        auto& d2 = d3.v2;
         auto& d = d2.v1;
-        d.magic = 0x56504432u; // VPD2
+        d.magic = 0x56504433u; // VPD3
         uint32_t fl = 0u;
         if (syncHostBpm.load())         fl |= 1u << 0;
         if (loopPlayback.load())        fl |= 1u << 1;
@@ -3838,9 +4068,10 @@ public:
         d2.wetWidthVal  = wetWidth.load();
         d2.uiWidthVal   = savedUiWidth.load();
         d2.uiHeightVal  = savedUiHeight.load();
+        d3.deBreathVal  = deBreathAmount.load();
         std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
-        ofs.write(reinterpret_cast<const char*>(&d2), sizeof(d2));
+        ofs.write(reinterpret_cast<const char*>(&d3), sizeof(d3));
         return ofs.good();
     }
 
@@ -3851,12 +4082,13 @@ public:
     bool loadUserDefaultsFromPath(const std::filesystem::path& p) {
         std::ifstream ifs(p, std::ios::binary);
         if (!ifs) return false;
-        UserDefaultsV2 d2{};
-        ifs.read(reinterpret_cast<char*>(&d2), sizeof(d2));
+        UserDefaultsV3 d3{};
+        ifs.read(reinterpret_cast<char*>(&d3), sizeof(d3));
         auto got = ifs.gcount();
+        const auto& d2 = d3.v2;
         const auto& d = d2.v1;
         if (got < static_cast<std::streamsize>(sizeof(UserDefaultsV1))) return false;
-        if (d.magic != 0x56504431u && d.magic != 0x56504432u) return false;
+        if (d.magic != 0x56504431u && d.magic != 0x56504432u && d.magic != 0x56504433u) return false;
         syncHostBpm.store((d.flags & (1u << 0)) != 0);
         loopPlayback.store((d.flags & (1u << 1)) != 0);
         withSongMode.store((d.flags & (1u << 2)) != 0);
@@ -3865,7 +4097,9 @@ public:
         wetLowCut.store((d.flags & (1u << 5)) != 0);
         limiterEnabled.store((d.flags & (1u << 6)) != 0);
         chainOverlapFx.store((d.flags & (1u << 7)) != 0);
-        autoCaptureOnPlay.store((d.flags & (1u << 8)) != 0);
+        if (d.magic == 0x56504433u) {
+            autoCaptureOnPlay.store((d.flags & (1u << 8)) != 0);
+        }
         autoGainMatch.store((d.flags & (1u << 9)) != 0);
         exportMode.store(std::clamp<int>(d.exportModeVal, 0, 2));
         snapMode.store(std::clamp<int>(d.snapModeVal, 0, 3));
@@ -3877,10 +4111,13 @@ public:
         masterWetMix.store(std::clamp(d.masterWet, 0.0f, 1.0f));
         macroTone.store(std::clamp(d.macroToneVal, -1.0f, 1.0f));
         favMask.store(d.favMaskVal & ((1u << kNumEffects) - 1u));
-        if (d.magic == 0x56504432u && got >= static_cast<std::streamsize>(sizeof(UserDefaultsV2))) {
+        if ((d.magic == 0x56504432u || d.magic == 0x56504433u) && got >= static_cast<std::streamsize>(sizeof(UserDefaultsV2))) {
             wetWidth.store(std::clamp(d2.wetWidthVal, 0.0f, 2.0f));
             savedUiWidth.store(std::clamp<int>(d2.uiWidthVal, 760, 1800));
             savedUiHeight.store(std::clamp<int>(d2.uiHeightVal, 523, 1240));
+        }
+        if (d.magic == 0x56504433u && got >= static_cast<std::streamsize>(sizeof(UserDefaultsV3))) {
+            deBreathAmount.store(std::clamp(d3.deBreathVal, 0.0f, 1.0f));
         }
         return true;
     }
@@ -3894,8 +4131,12 @@ private:
     WinLock renderMutex;
     double sampleRate = 44100.0;
     size_t maxFrames = 0;
+    static constexpr size_t kListenPreRollFrames = 4096u;
     std::vector<float> capL, capR;
+    std::vector<float> listenPreL, listenPreR;
+    size_t listenPreW = 0, listenPreCount = 0;
     std::vector<float> dryOverview, dryOverviewR;
+    std::vector<float> dryPartOverview, wetSumOverview, unityMixOverview;
     std::vector<float> laneL[kNumEffects], laneR[kNumEffects];
     std::vector<float> wetOverview[kNumEffects], wetOverviewR[kNumEffects];
     std::vector<float> dryMuteGain;
@@ -3921,6 +4162,7 @@ private:
     std::atomic<float> masterOutTrimNorm{12.0f / 18.0f};
     std::atomic<float> autoDuckAmount{0.0f};
     std::atomic<float> smartGateAmount{0.0f};
+    std::atomic<float> deBreathAmount{0.0f};
     std::atomic<int>   presetGenre{0};
     std::atomic<int>   musicalKey{0};
     std::atomic<int>   musicalScale{0};
@@ -3957,7 +4199,7 @@ private:
         int selRegId = -1;
         EffectParams defs[kNumEffects]{};
         float wetMix = 1.0f, dryGain = 1.0f, trimNorm = 12.0f / 18.0f;
-        float macroTone = 0.0f, wetWidth = 1.0f, pumpDepth = 0.55f, autoDuck = 0.0f, smartGate = 0.0f;
+        float macroTone = 0.0f, wetWidth = 1.0f, pumpDepth = 0.55f, autoDuck = 0.0f, smartGate = 0.0f, deBreath = 0.0f;
         int pumpMode = 0;
         bool chainOverlap = true, wetLowCut = false, autoGainMatch = false;
     };
@@ -4016,7 +4258,9 @@ private:
     LiveDspState liveState;
     std::atomic<float> liveScopeBins[kLiveScopeBins]{};
     std::atomic<int> liveScopePos{0};
-    std::atomic<bool> autoCaptureOnPlay{false};
+    std::atomic<bool> autoCaptureOnPlay{true};
+    std::atomic<bool> listenArmed{true};
+    std::atomic<bool> hostTransportSeen{false};
     std::atomic<bool> autoCapStarted{false};
     std::atomic<bool> pendingFinalizeCapture{false};
     std::atomic<bool> bypassAll{false};
@@ -4094,6 +4338,7 @@ private:
                 snap.sr = sampleRate;
                 snap.curBpm = bpm.load();
                 snap.gateAmt = smartGateAmount.load();
+                snap.deBreathAmt = deBreathAmount.load();
                 snap.duckAmt = autoDuckAmount.load();
                 snap.doChain = chainOverlapFx.load();
                 snap.useLowCut = wetLowCut.load();
@@ -4116,9 +4361,10 @@ private:
             std::atomic<int> kAtom{ snap.keyIdx };
             std::atomic<int> sAtom{ snap.scaleIdx };
             synthesizeSnapshot(snap.srcL, snap.srcR, snap.total, snap.sr, snap.curBpm,
-                               snap.gateAmt, snap.duckAmt, snap.doChain, snap.useLowCut, snap.useGainMatch,
+                               snap.gateAmt, snap.deBreathAmt, snap.duckAmt, snap.doChain, snap.useLowCut, snap.useGainMatch,
                                kAtom, sAtom, snap.regs,
-                               out.laneL, out.laneR, out.ovL, out.ovR, out.dryMuteGain);
+                               out.laneL, out.laneR, out.ovL, out.ovR, out.dryMuteGain,
+                               out.dryPartOv, out.wetSumOv, out.unityMixOv);
             if (asyncStop.load()) break;
             {
                 WinLockGuard dlock(dataMutex);
@@ -4829,6 +5075,7 @@ private:
         std::vector<float> laneL[kNumEffects], laneR[kNumEffects];
         std::vector<float> ovL[kNumEffects], ovR[kNumEffects];
         std::vector<float> dryMuteGain;
+        std::vector<float> dryPartOv, wetSumOv, unityMixOv;
     };
 
     struct RenderJobSnapshot {
@@ -4838,6 +5085,7 @@ private:
         double sr = 44100.0;
         double curBpm = 140.0;
         float gateAmt = 0.0f;
+        float deBreathAmt = 0.0f;
         float duckAmt = 0.0f;
         bool doChain = true;
         bool useLowCut = false;
@@ -4848,14 +5096,15 @@ private:
         std::vector<PaintRegion> regs;
     };
 
-    static void synthesizeSnapshot(const std::vector<float>& srcCapL, const std::vector<float>& srcCapR,
+    static void synthesizeSnapshot(const std::vector<float>& rawCapL, const std::vector<float>& rawCapR,
                                    size_t total, double synthSr, double curBpm,
-                                   float gateAmt, float duckAmt, bool doChain, bool useLowCut, bool useGainMatch,
+                                   float gateAmt, float deBreathAmt, float duckAmt, bool doChain, bool useLowCut, bool useGainMatch,
                                    const std::atomic<int>& synthKey, const std::atomic<int>& synthScale,
                                    const std::vector<PaintRegion>& srcRegs,
                                    std::vector<float> dstLaneL[kNumEffects], std::vector<float> dstLaneR[kNumEffects],
                                    std::vector<float> dstOvL[kNumEffects], std::vector<float> dstOvR[kNumEffects],
-                                   std::vector<float>& dstDryMute) {
+                                   std::vector<float>& dstDryMute,
+                                   std::vector<float>& dstDryPartOv, std::vector<float>& dstWetSumOv, std::vector<float>& dstUnityMixOv) {
         for (int e = 0; e < kNumEffects; ++e) {
             dstLaneL[e].assign(total, 0.0f);
             dstLaneR[e].assign(total, 0.0f);
@@ -4863,7 +5112,58 @@ private:
             dstOvR[e].clear();
         }
         dstDryMute.assign(total, 1.0f);
+        dstDryPartOv.clear();
+        dstWetSumOv.clear();
+        dstUnityMixOv.clear();
         if (total == 0) return;
+
+        // Spectral De-Breath Cleaner: attenuates sustained HF unvoiced inhale breaths (>= 42ms, > 1.95kHz) without touching voiced vowels or short consonants
+        std::vector<float> cleanCapL, cleanCapR;
+        if (deBreathAmt > 0.01f && total > 64 && rawCapL.size() >= total && rawCapR.size() >= total) {
+            cleanCapL.assign(rawCapL.begin(), rawCapL.begin() + static_cast<std::ptrdiff_t>(total));
+            cleanCapR.assign(rawCapR.begin(), rawCapR.begin() + static_cast<std::ptrdiff_t>(total));
+            std::vector<float> voicedBuf(total, 0.0f), breathBuf(total, 0.0f);
+            float refPk = 0.02f;
+            for (size_t i = 0; i < total; ++i) {
+                float m = 0.5f * (cleanCapL[i] + cleanCapR[i]);
+                voicedBuf[i] = m;
+                breathBuf[i] = m;
+                refPk = std::max(refPk, std::max(std::abs(cleanCapL[i]), std::abs(cleanCapR[i])));
+            }
+            Biquad vHp, vLp, bHp, bLp;
+            vHp.setHighPass(synthSr, 85.0);   vLp.setLowPass(synthSr, 920.0);
+            bHp.setHighPass(synthSr, 1950.0); bLp.setLowPass(synthSr, 6800.0);
+            vHp.processBlock(voicedBuf); vLp.processBlock(voicedBuf);
+            bHp.processBlock(breathBuf); bLp.processBlock(breathBuf);
+
+            float att = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.016 * synthSr)));
+            float rel = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.045 * synthSr)));
+            float gAtt = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.012 * synthSr)));
+            float gRel = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.032 * synthSr)));
+            size_t minBreathSamples = static_cast<size_t>(0.042 * synthSr);
+            float softCap = std::max(0.05f, refPk * 0.42f);
+            float vEnv = 0.0f, bEnv = 0.0f, tEnv = 0.0f, gSm = 1.0f;
+            size_t breathRun = 0;
+            float maxCut = 1.0f - deBreathAmt * 0.84f;
+            for (size_t i = 0; i < total; ++i) {
+                float vAbs = std::abs(voicedBuf[i]);
+                float bAbs = std::abs(breathBuf[i]);
+                float tAbs = std::max(std::abs(cleanCapL[i]), std::abs(cleanCapR[i]));
+                vEnv = (vAbs > vEnv) ? (att * vEnv + (1.0f - att) * vAbs) : (rel * vEnv + (1.0f - rel) * vAbs);
+                bEnv = (bAbs > bEnv) ? (att * bEnv + (1.0f - att) * bAbs) : (rel * bEnv + (1.0f - rel) * bAbs);
+                tEnv = (tAbs > tEnv) ? (att * tEnv + (1.0f - att) * tAbs) : (rel * tEnv + (1.0f - rel) * tAbs);
+                bool isBreathCond = (bEnv > vEnv * 1.40f + 0.002f) && (bEnv > 0.0025f) && (tEnv < softCap);
+                if (isBreathCond) ++breathRun;
+                else breathRun = 0;
+                float targetG = (breathRun >= minBreathSamples) ? maxCut : 1.0f;
+                gSm = (targetG < gSm) ? (gAtt * gSm + (1.0f - gAtt) * targetG) : (gRel * gSm + (1.0f - gRel) * targetG);
+                cleanCapL[i] *= gSm;
+                cleanCapR[i] *= gSm;
+                dstDryMute[i] *= gSm;
+            }
+        }
+        const std::vector<float>& srcCapL = (!cleanCapL.empty()) ? cleanCapL : rawCapL;
+        const std::vector<float>& srcCapR = (!cleanCapR.empty()) ? cleanCapR : rawCapR;
 
         auto findVocalTransient = [&](size_t a, size_t b) -> size_t {
             float mx = 0.001f;
@@ -6621,6 +6921,34 @@ private:
                 buildPeakOverviewStereo(dstLaneL[e], dstLaneR[e], total, synthSr, dstOvL[e], dstOvR[e]);
             }
         }
+        if (total > 0) {
+            size_t binFrames = std::max<size_t>(32, static_cast<size_t>(kOverviewBinSec * synthSr));
+            size_t numOv = (total + binFrames - 1) / binFrames;
+            dstDryPartOv.assign(numOv, 0.0f);
+            dstWetSumOv.assign(numOv, 0.0f);
+            dstUnityMixOv.assign(numOv, 0.0f);
+            size_t stride = std::max<size_t>(1, binFrames / 16);
+            for (size_t b = 0; b < numOv; ++b) {
+                size_t s0 = b * binFrames;
+                size_t s1 = std::min(total, s0 + binFrames);
+                float dPk = 0.0f, wPk = 0.0f, mPk = 0.0f;
+                for (size_t s = s0; s < s1; s += stride) {
+                    float mg = dstDryMute[s];
+                    float dl = rawCapL[s] * mg;
+                    float dr = ((s < rawCapR.size()) ? rawCapR[s] : rawCapL[s]) * mg;
+                    float wl = 0.0f, wr = 0.0f;
+                    for (int e = 0; e < kNumEffects; ++e) {
+                        if (s < dstLaneL[e].size()) { wl += dstLaneL[e][s]; wr += dstLaneR[e][s]; }
+                    }
+                    dPk = std::max(dPk, std::max(std::abs(dl), std::abs(dr)));
+                    wPk = std::max(wPk, std::max(std::abs(wl), std::abs(wr)));
+                    mPk = std::max(mPk, std::max(std::abs(dl + wl), std::abs(dr + wr)));
+                }
+                dstDryPartOv[b] = dPk;
+                dstWetSumOv[b]  = wPk;
+                dstUnityMixOv[b] = mPk;
+            }
+        }
         }
 
     void commitRenderOutputsLocked(RenderBuffers& buf) {
@@ -6632,6 +6960,9 @@ private:
             wetOverviewR[e].swap(buf.ovR[e]);
         }
         dryMuteGain.swap(buf.dryMuteGain);
+        dryPartOverview.swap(buf.dryPartOv);
+        wetSumOverview.swap(buf.wetSumOv);
+        unityMixOverview.swap(buf.unityMixOv);
     }
 
     void renderAllLanesLocked() {
@@ -6642,15 +6973,17 @@ private:
         double sr = sampleRate;
         double curBpm = bpm.load();
         float gateAmt = smartGateAmount.load();
+        float deBrAmt = deBreathAmount.load();
         float duckAmt = autoDuckAmount.load();
         bool doChain = chainOverlapFx.load();
         bool useLowCut = wetLowCut.load();
         bool useGainMatch = autoGainMatch.load();
         std::atomic<int> kSync{ musicalKey.load() };
         std::atomic<int> sSync{ musicalScale.load() };
-        synthesizeSnapshot(capL, capR, total, sr, curBpm, gateAmt, duckAmt, doChain, useLowCut, useGainMatch,
+        synthesizeSnapshot(capL, capR, total, sr, curBpm, gateAmt, deBrAmt, duckAmt, doChain, useLowCut, useGainMatch,
                            kSync, sSync, regions,
-                           tmp.laneL, tmp.laneR, tmp.ovL, tmp.ovR, tmp.dryMuteGain);
+                           tmp.laneL, tmp.laneR, tmp.ovL, tmp.ovR, tmp.dryMuteGain,
+                           tmp.dryPartOv, tmp.wetSumOv, tmp.unityMixOv);
         commitRenderOutputsLocked(tmp);
         {
             std::lock_guard<std::mutex> dlk(asyncDoneMtx);

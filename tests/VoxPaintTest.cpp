@@ -248,6 +248,7 @@ int main(int argc, char** argv) {
     // Re-apply specific v3.1 state values before VP06 round-trip check
     eng.setAutoDuckAmount(0.90f);
     eng.setSmartGateAmount(0.55f);
+    eng.setDeBreathAmount(0.65f);
     eng.setPresetGenre(2);
     eng.setMusicalKey(7);
     eng.setMusicalScale(3);
@@ -352,6 +353,7 @@ int main(int argc, char** argv) {
     }
     if (std::abs(proc2->getEngine().getAutoDuckAmount() - 0.90f) > 0.02f ||
         std::abs(proc2->getEngine().getSmartGateAmount() - 0.55f) > 0.02f ||
+        std::abs(proc2->getEngine().getDeBreathAmount() - 0.65f) > 0.02f ||
         proc2->getEngine().getPresetGenre() != 2 ||
         proc2->getEngine().getMusicalKey() != 7 ||
         proc2->getEngine().getMusicalScale() != 3 ||
@@ -385,6 +387,7 @@ int main(int argc, char** argv) {
     proc->setMacroToneFromUi(0.0f);
     eng.setPresetGenre(0);
     eng.setSmartGateAmount(0.0f);
+    eng.setDeBreathAmount(0.0f);
     eng.setPumpMode(0);
     eng.setMusicalKey(0);
     eng.setMusicalScale(0);
@@ -591,6 +594,7 @@ int main(int argc, char** argv) {
         eng2.setExportMode(2);
         eng2.setWetLowCut(true);
         eng2.setAutoDuckAmount(0.65f);
+        eng2.setDeBreathAmount(0.75f);
         eng2.setPumpMode(3);
         bool origFav0 = eng2.isEffectFavorite(kBackverb);
         if (!origFav0) eng2.toggleEffectFavorite(kBackverb);
@@ -599,12 +603,14 @@ int main(int argc, char** argv) {
         eng2.setExportMode(0);
         eng2.setWetLowCut(false);
         eng2.setAutoDuckAmount(0.0f);
+        eng2.setDeBreathAmount(0.0f);
         eng2.setPumpMode(0);
         eng2.toggleEffectFavorite(kBackverb);
         eng2.setMasterWetMix(0.33f);
         if (!eng2.loadUserDefaultsFromPath(defPath)) return 89;
         if (eng2.getExportMode() != 2 || !eng2.isWetLowCut() ||
             std::abs(eng2.getAutoDuckAmount() - 0.65f) > 0.01f ||
+            std::abs(eng2.getDeBreathAmount() - 0.75f) > 0.01f ||
             eng2.getPumpMode() != 3 || !eng2.isEffectFavorite(kBackverb) ||
             std::abs(eng2.getMasterWetMix() - 0.72f) > 0.01f) return 90;
         defFile.deleteFile();
@@ -850,11 +856,156 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f DeepVox=%.3f/%.3f HighVox=%.3f ThrowDuck=%.3f->%.3f\n",
+        // 7c. Smart Listen (Auto-Arm + Silence Guard + Pre-Roll + Auto-Disarm Loop Protect + Re-Listen)
+        {
+            auto procSL = std::make_unique<VoxPaintProcessor>();
+            procSL->prepareToPlay(44100.0, 512);
+            auto& slEng = procSL->getEngine();
+            slEng.setAutoPersistFavorites(false);
+            if (!slEng.isAutoCaptureOnPlay() || !slEng.isListenArmed()) return 113;
+
+            juce::AudioBuffer<float> slBuf(2, 512);
+            juce::MidiBuffer slMidi;
+            slEng.updateHostContext(130.0, true, 0.0, true, true);
+            slBuf.clear();
+            for (int b = 0; b < 8; ++b) procSL->processBlock(slBuf, slMidi);
+            if (slEng.isCapturing() || slEng.getCapturedFrames() != 0) return 114;
+
+            for (int b = 0; b < 6; ++b) {
+                double musicPos = static_cast<double>(b * 512) / 44100.0 * (130.0 / 60.0);
+                slEng.updateHostContext(130.0, true, musicPos, true, true);
+                for (int i = 0; i < 512; ++i) {
+                    float v = static_cast<float>(0.30 * std::sin(2.0 * kPi * 240.0 * (b * 512 + i) / 44100.0));
+                    slBuf.setSample(0, i, v); slBuf.setSample(1, i, v);
+                }
+                procSL->processBlock(slBuf, slMidi);
+            }
+            if (!slEng.isCapturing()) return 115;
+            slEng.updateHostContext(130.0, true, 0.5, true, false);
+            if (slEng.isCapturing() || !slEng.consumePendingFinalizeCapture() || slEng.isListenArmed() || slEng.getCapturedFrames() == 0)
+                return 116;
+
+            int regProt = slEng.addRegion(kThrowVox, 0.01, std::min(0.08, slEng.getCaptureSeconds()));
+            if (regProt < 0) return 117;
+            // Re-play DAW while disarmed -> must NOT wipe existing painted region!
+            slEng.updateHostContext(130.0, true, 0.0, true, true);
+            for (int i = 0; i < 512; ++i) { slBuf.setSample(0, i, 0.30f); slBuf.setSample(1, i, 0.30f); }
+            procSL->processBlock(slBuf, slMidi);
+            slEng.updateHostContext(130.0, true, 0.1, true, false);
+            if (slEng.isCapturing() || slEng.getRegionsSnapshot().size() != 1u) return 118;
+
+            // User clicks Listen to re-arm & record new take
+            slEng.toggleListen(false);
+            if (!slEng.isListenArmed()) return 119;
+            slEng.updateHostContext(130.0, true, 0.0, true, true);
+            for (int b = 0; b < 4; ++b) procSL->processBlock(slBuf, slMidi);
+            if (!slEng.isCapturing()) return 120;
+            slEng.updateHostContext(130.0, true, 0.2, true, false);
+            (void)slEng.consumePendingFinalizeCapture();
+        }
+
+        // 7d. Apply to Phrase Ends Only + Spectral De-Breath + On-Wave Clip Peaks + Alt Scrub Preview
+        int phraseEndsAdded = 0;
+        float vowelBeforeBr = 0.0f, vowelAfterBr = 0.0f, breathBeforeBr = 0.0f, breathAfterBr = 0.0f;
+        float clipMaxHot = 0.0f, clipQuietTail = 0.0f;
+        {
+            std::vector<float> phAudio(44100 * 7, 0.0f);
+            auto fillPhrase = [&](double t0, double t1) {
+                size_t a = static_cast<size_t>(t0 * 44100.0);
+                size_t b = static_cast<size_t>(t1 * 44100.0);
+                for (size_t i = a; i < b && i < phAudio.size(); ++i) {
+                    phAudio[i] = static_cast<float>(0.32 * std::sin(2.0 * kPi * 210.0 * i / 44100.0));
+                }
+            };
+            fillPhrase(0.20, 1.95);
+            fillPhrase(2.40, 4.15);
+            fillPhrase(4.65, 6.50);
+            eng2.clearAll(true);
+            eng2.setDeBreathAmount(0.0f);
+            eng2.loadStereoBuffer(phAudio.data(), phAudio.data(), phAudio.size(), 44100.0);
+            phraseEndsAdded = eng2.applyEffectToPhraseEnds(kThrowVox);
+            auto peRegs = eng2.getRegionsSnapshot();
+            if (phraseEndsAdded != 3 || peRegs.size() != 3u) return 121;
+            for (const auto& pr : peRegs) {
+                if ((pr.endSec - pr.startSec) > 1.25 || pr.startSec < 0.70) return 122;
+            }
+
+            // De-Breath test: 220+440Hz voiced phrase (0.1..0.7s) + 2.5..5.5kHz breath sound in gap (0.9..1.25s)
+            std::vector<float> brAudio(44100 * 2, 0.0f);
+            for (size_t i = 4410; i < 30870; ++i) {
+                double t = static_cast<double>(i) / 44100.0;
+                brAudio[i] = static_cast<float>(0.35 * (0.7 * std::sin(2.0 * kPi * 220.0 * t) + 0.3 * std::sin(2.0 * kPi * 440.0 * t)));
+            }
+            uint32_t lcg = 0x13572468u;
+            Biquad brBpHp, brBpLp;
+            brBpHp.setHighPass(44100.0, 2600.0);
+            brBpLp.setLowPass(44100.0, 5200.0);
+            for (size_t i = 39690; i < 55125; ++i) {
+                lcg = lcg * 1664525u + 1013904223u;
+                float white = (static_cast<float>(lcg & 0xFFFFu) / 32768.0f) - 1.0f;
+                brAudio[i] = brBpLp.process(brBpHp.process(white)) * 0.22f;
+            }
+            eng2.clearAll(true);
+            eng2.setDeBreathAmount(0.0f);
+            eng2.loadStereoBuffer(brAudio.data(), brAudio.data(), brAudio.size(), 44100.0);
+            int brReg = eng2.addRegion(kHighVox, 0.05, 1.40);
+            if (brReg < 0) return 123;
+            auto measureSpanRms = [&](double s0, double s1) -> float {
+                size_t f0 = static_cast<size_t>(s0 * 44100.0);
+                size_t f1 = static_cast<size_t>(s1 * 44100.0);
+                eng2.setPlayheadSec(s0);
+                eng2.setWithSongMode(false);
+                eng2.setPlaying(true);
+                double sq = 0.0; size_t cnt = 0;
+                juce::AudioBuffer<float> mBuf(2, 512);
+                juce::MidiBuffer mMidi;
+                size_t nBlocks = (f1 > f0) ? ((f1 - f0) / 512) : 1;
+                for (size_t bk = 0; bk < nBlocks; ++bk) {
+                    mBuf.clear();
+                    proc2->processBlock(mBuf, mMidi);
+                    for (int k = 0; k < 512; ++k) {
+                        float sm = mBuf.getSample(0, k);
+                        sq += static_cast<double>(sm) * static_cast<double>(sm);
+                        ++cnt;
+                    }
+                }
+                eng2.setPlaying(false);
+                return static_cast<float>(std::sqrt(sq / std::max<size_t>(1, cnt)));
+            };
+            vowelBeforeBr  = measureSpanRms(0.20, 0.55);
+            breathBeforeBr = measureSpanRms(1.02, 1.22);
+            eng2.setDeBreathAmount(0.90f);
+            eng2.renderAllLanes();
+            vowelAfterBr   = measureSpanRms(0.20, 0.55);
+            breathAfterBr  = measureSpanRms(1.02, 1.22);
+            if (breathAfterBr >= breathBeforeBr * 0.45f || vowelAfterBr < vowelBeforeBr * 0.85f) return 124;
+
+            // Clip peaks + Alt scrub test
+            eng2.setDeBreathAmount(0.0f);
+            eng2.setRegionGain(brReg, 1.50f, false);
+            std::vector<float> clPk;
+            eng2.getClipPeaks(0.0, 2.0, 64, 1.0f, 1.0f, 2.0f, clPk);
+            for (size_t bi = 0; bi < clPk.size(); ++bi) {
+                if (bi >= 8 && bi <= 20) clipMaxHot = std::max(clipMaxHot, clPk[bi]);
+                if (bi >= 52) clipQuietTail = std::max(clipQuietTail, clPk[bi]);
+            }
+            if (clipMaxHot < 0.985f || clipQuietTail > 0.35f) return 125;
+
+            if (!eng2.scrubAtSec(0.25, 0.16)) return 126;
+            juce::AudioBuffer<float> scrubBuf(2, 512);
+            juce::MidiBuffer scrubMidi;
+            scrubBuf.clear();
+            proc2->processBlock(scrubBuf, scrubMidi);
+            if (scrubBuf.getMagnitude(0, 0, 512) < 0.02f) return 127;
+            eng2.stopAudition();
+        }
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f DeepVox=%.3f/%.3f HighVox=%.3f ThrowDuck=%.3f->%.3f PhraseEnds=%d DeBreath=%.4f->%.4f/v%.3f->%.3f ClipPk=%.2f/%.2f\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
                     tailActive, tailMuted, midRampPeak, postRampPeak,
                     maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size(),
-                    qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum, dvMean, dvDiff, hvMean, sumQ, sumL);
+                    qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum, dvMean, dvDiff, hvMean, sumQ, sumL,
+                    phraseEndsAdded, breathBeforeBr, breathAfterBr, vowelBeforeBr, vowelAfterBr, clipMaxHot, clipQuietTail);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

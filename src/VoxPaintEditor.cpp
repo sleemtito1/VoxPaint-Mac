@@ -261,8 +261,9 @@ void VoxPaintEditor::updateLayout() {
     rcZoomIn  = { rcStage.right - 68.0f, zy, rcStage.right - 42.0f, zy + 26.0f };
     rcZoomOut = { rcStage.right - 98.0f, zy, rcStage.right - 72.0f, zy + 26.0f };
     float scx = rcStage.cx();
-    rcSurpriseBtn = { scx - 136.0f, rcStage.bottom - 74.0f, scx - 4.0f, rcStage.bottom - 46.0f };
-    rcPaintAllBtn = { scx + 4.0f,   rcStage.bottom - 74.0f, scx + 136.0f, rcStage.bottom - 46.0f };
+    rcSurpriseBtn  = { scx - 194.0f, rcStage.bottom - 74.0f, scx - 70.0f,  rcStage.bottom - 46.0f };
+    rcPaintAllBtn  = { scx - 62.0f,  rcStage.bottom - 74.0f, scx + 62.0f,  rcStage.bottom - 46.0f };
+    rcPaintEndsBtn = { scx + 70.0f,  rcStage.bottom - 74.0f, scx + 194.0f, rcStage.bottom - 46.0f };
 
     rcInspector = { 24.0f, rcStage.bottom + 12.0f, w - 24.0f, h - 18.0f };
     float iy0 = rcInspector.top;
@@ -1825,22 +1826,28 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         g.drawRoundedRectangle(rcDock.j(), 23.0f, 1.0f);
     }
 
-    drawAcrylicKey3D(g, rcCapture, 18.0f, capNow ? 0xFF3645 : 0xB82D40, capNow, hoverBtn == 1, pressedBtn == 1, 0.98f);
+    bool armNow = engine->isListenArmed();
+    bool armPulseOn = armNow && engine->isAutoCaptureOnPlay() && engine->isHostTransportSeen();
+    uint32_t capCol = capNow ? 0xFF3645u : (armPulseOn ? 0xD9468Fu : 0xB82D40u);
+    drawAcrylicKey3D(g, rcCapture, 18.0f, capCol, capNow || armPulseOn, hoverBtn == 1, pressedBtn == 1, 0.98f);
     {
         RectF rCapT = shiftBtn(rcCapture, 1);
         float cx = rCapT.cx(), cy = rCapT.cy();
         if (!capNow) {
-            g.setColour(colF(0.22f, 0.045f, 0.065f, 0.26f));
+            g.setColour(armPulseOn ? colF(0.24f, 0.055f, 0.16f, 0.34f) : colF(0.22f, 0.045f, 0.065f, 0.26f));
             g.fillRoundedRectangle(rCapT.j(), 18.0f);
-            g.setColour(colF(0.75f, 0.22f, 0.28f, hoverBtn == 1 ? 0.72f : 0.44f));
-            g.drawRoundedRectangle(rCapT.j(), 18.0f, 1.0f);
+            g.setColour(armPulseOn ? colRGB(0xFF66A8, 0.50f + 0.32f * std::sin(timeSec * 4.5f))
+                                   : colF(0.75f, 0.22f, 0.28f, hoverBtn == 1 ? 0.72f : 0.44f));
+            g.drawRoundedRectangle(rCapT.j(), 18.0f, armPulseOn ? 1.35f : 1.0f);
         }
-        g.setColour(colRGB(0xFF3848, capNow ? 0.42f : 0.22f));
-        g.fillEllipse(cx - 30.0f - 7.0f, cy - 7.0f, 14.0f, 14.0f);
-        g.setColour(capNow ? colF(1.0f, 0.96f, 0.96f, 1.0f) : colRGB(0xEF4444, 1.0f));
-        g.fillEllipse(cx - 30.0f - 4.4f, cy - 4.4f, 8.8f, 8.8f);
-        drawTextFit(g, capNow ? "Stop" : "Capture", { cx - 18.0f, rCapT.top, rCapT.right - 8.0f, rCapT.bottom },
-                    12.8f, true, colF(0.98f, 0.97f, 1.0f, 1.0f), juce::Justification::centredLeft);
+        float pulseR = armPulseOn ? (1.0f + 0.22f * std::sin(timeSec * 4.5f)) : 1.0f;
+        g.setColour(colRGB(armPulseOn ? 0xFF66A8u : 0xFF3848u, capNow ? 0.44f : (armPulseOn ? 0.36f : 0.22f)));
+        g.fillEllipse(cx - 32.0f - 7.0f * pulseR, cy - 7.0f * pulseR, 14.0f * pulseR, 14.0f * pulseR);
+        g.setColour(capNow ? colF(1.0f, 0.96f, 0.96f, 1.0f) : colRGB(armPulseOn ? 0xFF7AE5u : 0xEF4444u, 1.0f));
+        g.fillEllipse(cx - 32.0f - 4.2f, cy - 4.2f, 8.4f, 8.4f);
+        juce::String capTxt = capNow ? "Stop" : (armPulseOn ? "Listen..." : "Listen");
+        drawTextFit(g, capTxt, { cx - 20.0f, rCapT.top, rCapT.right - 6.0f, rCapT.bottom },
+                    12.2f, true, colF(0.98f, 0.97f, 1.0f, 1.0f), juce::Justification::centredLeft);
     }
 
     bool playingNow = engine->isPlaying();
@@ -2284,6 +2291,22 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                 float x1 = std::clamp(secToX(rg.endSec),   rcStage.left + 8.0f, rcStage.right - 8.0f);
                 drawPaintedMotionFX(g, rg, x0, x1, midY, maxAmp, timeSec);
             }
+
+            // Per-Region / On-Wave Clipping Warning Strip (>= 0.985 peak / -0.13 dBFS)
+            std::vector<float> clipPeaks;
+            engine->getClipPeaks(viewStartSec, viewStartSec + viewDurSec, 340,
+                                 engine->getMasterWetMix(), engine->getMasterDryGain(),
+                                 engine->getMasterOutTrimLin(), clipPeaks);
+            float colW = (rcStage.w() - 16.0f) / static_cast<float>(std::max<size_t>(1, clipPeaks.size()));
+            for (size_t b = 0; b < clipPeaks.size(); ++b) {
+                if (clipPeaks[b] < 0.985f) continue;
+                float cx0 = rcStage.left + 8.0f + static_cast<float>(b) * colW;
+                float cw  = std::max(2.0f, colW + 0.5f);
+                g.setColour(colRGB(0xFF3648, 0.24f));
+                g.fillRect(cx0, rcStage.top + 28.0f, cw, rcStage.h() - 68.0f);
+                g.setColour(colRGB(0xFF3648, 0.94f));
+                g.fillRoundedRectangle(cx0, rcStage.top + 27.0f, cw, 3.2f, 1.2f);
+            }
         }
 
         if (!wavePg.isEmpty() && dragMode == DragMode::PaintNew && activeEffect >= 0) {
@@ -2508,16 +2531,20 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                         10.5f, true, isLocked ? colRGB(0xFFD15C, 0.92f) : colF(0.68f, 0.66f, 0.82f, 0.9f));
         } else if (regs.empty()) {
             bool hasAudio = (engine->getCapturedFrames() > 0);
+            bool armedNow = engine->isListenArmed() && engine->isAutoCaptureOnPlay() && engine->isHostTransportSeen();
             juce::String msg = hasAudio
                 ? juce::String("Pick a colour above & paint words — or use quick presets below")
-                : juce::String(juce::CharPointer_UTF8("Press Capture to record vocals  \xe2\x80\xa2  or drop an audio/.vxpreset file here"));
+                : (armedNow ? juce::String(juce::CharPointer_UTF8("Armed  \xe2\x80\xa2  Press Play in DAW to auto-listen  \xe2\x80\xa2  or drop audio/.vxpreset"))
+                            : juce::String(juce::CharPointer_UTF8("Click Listen to arm  \xe2\x80\xa2  or drop an audio/.vxpreset file here")));
             drawTextFit(g, msg, { rcStage.left, rcStage.bottom - 34.0f, rcStage.right, rcStage.bottom - 12.0f },
-                        10.5f, true, colF(0.72f, 0.70f, 0.84f, 0.9f));
+                        10.5f, true, armedNow ? colRGB(0xFF9CD6, 0.92f) : colF(0.72f, 0.70f, 0.84f, 0.9f));
             if (hasAudio) {
                 drawAcrylicKey3D(g, rcSurpriseBtn, 14.0f, 0xA066FF, false, hoverBtn == 20, pressedBtn == 20, 0.94f);
-                drawTextFit(g, "Surprise me", shiftBtn(rcSurpriseBtn, 20), 11.0f, true, colF(0.96f, 0.94f, 1.0f, 1.0f));
+                drawTextFit(g, "Surprise me", shiftBtn(rcSurpriseBtn, 20), 10.6f, true, colF(0.96f, 0.94f, 1.0f, 1.0f));
                 drawAcrylicKey3D(g, rcPaintAllBtn, 14.0f, brushRGB, false, hoverBtn == 30, pressedBtn == 30, 0.94f);
-                drawTextFit(g, "Paint All Words", shiftBtn(rcPaintAllBtn, 30), 11.0f, true, colF(0.96f, 0.94f, 1.0f, 1.0f));
+                drawTextFit(g, "Paint All", shiftBtn(rcPaintAllBtn, 30), 10.6f, true, colF(0.96f, 0.94f, 1.0f, 1.0f));
+                drawAcrylicKey3D(g, rcPaintEndsBtn, 14.0f, 0x36F9D8, false, hoverBtn == 36, pressedBtn == 36, 0.94f);
+                drawTextFit(g, "Phrase Ends", shiftBtn(rcPaintEndsBtn, 36), 10.6f, true, colF(0.96f, 0.94f, 1.0f, 1.0f));
             }
         }
 
@@ -2748,19 +2775,24 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         g.setColour(colF(0.09f, 0.07f, 0.16f, 0.96f)); g.fillRoundedRectangle(rcTip.j(), 6.0f);
         g.setColour(colF(0.45f, 0.40f, 0.65f, 0.9f)); g.drawRoundedRectangle(rcTip.j(), 6.0f, 1.0f);
         drawTextFit(g, "Bar " + juce::String(engine->getCaptureStartBar()) + " | Shift+Drag: Phrase | R-Click: Save", rcTip, 9.6f, true, colF(0.95f, 0.95f, 1.0f, 1.0f));
+    } else if (rcCapture.contains(mouseX, mouseY) && openPopup == PopupKind::None && !showHelpModal && !showSettingsModal) {
+        RectF rcTip{ rcCapture.left - 36.0f, rcCapture.bottom + 4.0f, rcCapture.right + 44.0f, rcCapture.bottom + 24.0f };
+        g.setColour(colF(0.09f, 0.07f, 0.16f, 0.96f)); g.fillRoundedRectangle(rcTip.j(), 6.0f);
+        g.setColour(colF(0.45f, 0.40f, 0.65f, 0.9f)); g.drawRoundedRectangle(rcTip.j(), 6.0f, 1.0f);
+        drawTextFit(g, "Click: Smart Listen | R-Click: Manual Record", rcTip, 9.4f, true, colF(0.95f, 0.95f, 1.0f, 1.0f));
     }
 
     if (showHelpModal) {
         RectF box{ kUiWidth * 0.5f - 246.0f, kUiHeight * 0.5f - 134.0f, kUiWidth * 0.5f + 246.0f, kUiHeight * 0.5f + 134.0f };
         g.setColour(colF(0.08f, 0.06f, 0.15f, 0.97f)); g.fillRoundedRectangle(box.j(), 14.0f);
         g.setColour(colRGB(0xA066FF, 0.9f)); g.drawRoundedRectangle(box.j(), 14.0f, 1.4f);
-        drawTextFit(g, "VoxPaint v3.1 Guide  -  Team Audio Wave", { box.left, box.top + 14.0f, box.right, box.top + 42.0f }, 15.0f, true, colF(1, 1, 1, 1));
+        drawTextFit(g, "VoxPaint v3.5 Guide  -  Team Audio Wave", { box.left, box.top + 14.0f, box.right, box.top + 42.0f }, 15.0f, true, colF(1, 1, 1, 1));
         g.setFont(juce::Font(juce::FontOptions(11.4f)));
         g.setColour(colF(0.86f, 0.85f, 0.96f, 1.0f));
         g.drawMultiLineText(
-            "1. Capture / Auto-Capture or drop WAV/FLAC/.vxpreset | Starred Favorites Auto-Save\n"
-            "2. SLOT A/B Compare (R-Click Bypass) | WET / OUT / TONE / WIDE M/S Stereo Bus\n"
-            "3. Per-region WET / Gain / Mix knobs (Double-Click resets) | R-Click: Save Phrase WAV\n"
+            "1. Smart Listen arms automatically for DAW Play (R-Click Listen = Manual Record)\n"
+            "2. SLOT A/B Compare (R-Click Bypass) | Phrase Ends Only + Spectral De-Breath\n"
+            "3. Per-region WET / Gain / Mix knobs (Red Rail = Clip) | Alt+Hover Scrub Audio\n"
             "4. Keys: Space Play | R Loop | Middle-Drag Pan | Ctrl+E Split | Ctrl+C/V | Del\n"
             "5. More Menu: Chain Presets + 8 User Presets + Load/Save .vxpreset | Save Default",
             static_cast<int>(box.left + 18.0f), static_cast<int>(box.top + 56.0f), static_cast<int>(box.w() - 36.0f));
@@ -2768,15 +2800,17 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
         RectF box{ kUiWidth * 0.5f - 205.0f, kUiHeight * 0.5f - 278.0f, kUiWidth * 0.5f + 205.0f, kUiHeight * 0.5f + 278.0f };
         g.setColour(colF(0.08f, 0.06f, 0.15f, 0.98f)); g.fillRoundedRectangle(box.j(), 14.0f);
         g.setColour(colRGB(0x8F68FF, 0.9f)); g.drawRoundedRectangle(box.j(), 14.0f, 1.4f);
-        drawTextFit(g, "Settings & FX Chain", { box.left, box.top + 10.0f, box.right, box.top + 36.0f }, 15.0f, true, colF(1, 1, 1, 1));
+        drawTextFit(g, "Settings & FX Chain", { box.left, box.top + 10.0f, box.right, box.top + 34.0f }, 15.0f, true, colF(1, 1, 1, 1));
         const char* snapNames[4] = { "OFF", "1/4 Beat", "1/8 Beat", "1/16 Beat" };
         auto row = [&](float y0, float y1, const juce::String& t, juce::Colour col) {
-            drawTextFit(g, t, { box.left + 22.0f, y0, box.right - 22.0f, y1 }, 11.4f, false, col, juce::Justification::centredLeft);
+            drawTextFit(g, t, { box.left + 22.0f, y0, box.right - 22.0f, y1 }, 11.0f, false, col, juce::Justification::centredLeft);
         };
-        row(box.top + 40.0f,  box.top + 64.0f,  juce::String(engine->isHostSyncBpm() ? "[ON] " : "[OFF] ") + "Host BPM Sync", colF(0.95f, 0.95f, 1.0f, 1.0f));
-        row(box.top + 66.0f,  box.top + 90.0f,  juce::String(engine->isLoopPlayback() ? "[ON] " : "[OFF] ") + "Loop Playback", colF(0.95f, 0.95f, 1.0f, 1.0f));
-        row(box.top + 92.0f,  box.top + 116.0f, juce::String(engine->isWithSongMode() ? "[ON] Mode: With song" : "[OFF] Mode: Solo"), colF(0.95f, 0.95f, 1.0f, 1.0f));
-        row(box.top + 118.0f, box.top + 142.0f, juce::String(engine->isFollowHostTransport() ? "[ON] " : "[OFF] ") + "Follow DAW Playhead", colF(0.95f, 0.95f, 1.0f, 1.0f));
+        float ry = box.top + 38.0f;
+        const float rh = 24.0f;
+        row(ry, ry + rh, juce::String(engine->isHostSyncBpm() ? "[ON] " : "[OFF] ") + "Host BPM Sync", colF(0.95f, 0.95f, 1.0f, 1.0f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isLoopPlayback() ? "[ON] " : "[OFF] ") + "Loop Playback", colF(0.95f, 0.95f, 1.0f, 1.0f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isWithSongMode() ? "[ON] Mode: With song" : "[OFF] Mode: Solo"), colF(0.95f, 0.95f, 1.0f, 1.0f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isFollowHostTransport() ? "[ON] " : "[OFF] ") + "Follow DAW Playhead", colF(0.95f, 0.95f, 1.0f, 1.0f)); ry += rh;
         int exM = engine->getExportMode();
         const char* exLabels[3] = {
             "[STEMS] Drag out: Separate Effect Stems",
@@ -2784,33 +2818,36 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             "[WET SUM] Drag out: Combined Wet Only"
         };
         uint32_t exCols[3] = { 0xA066FF, 0x12D0F5, 0x36F9D8 };
-        row(box.top + 144.0f, box.top + 168.0f, juce::String(exLabels[std::clamp(exM, 0, 2)]), colRGB(exCols[std::clamp(exM, 0, 2)], 1.0f));
-        row(box.top + 170.0f, box.top + 194.0f, juce::String(engine->isExport24Bit() ? "[24B] WAV Format: 24-bit PCM" : "[32F] WAV Format: 32-bit Float"), colRGB(0x12D0F5, 1.0f));
-        row(box.top + 196.0f, box.top + 220.0f, juce::String("[SNAP] Beat Grid: ") + snapNames[engine->getSnapMode()], colF(0.95f, 0.92f, 1.0f, 1.0f));
+        row(ry, ry + rh, juce::String(exLabels[std::clamp(exM, 0, 2)]), colRGB(exCols[std::clamp(exM, 0, 2)], 1.0f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isExport24Bit() ? "[24B] WAV Format: 24-bit PCM" : "[32F] WAV Format: 32-bit Float"), colRGB(0x12D0F5, 1.0f)); ry += rh;
+        row(ry, ry + rh, juce::String("[SNAP] Beat Grid: ") + snapNames[engine->getSnapMode()], colF(0.95f, 0.92f, 1.0f, 1.0f)); ry += rh;
         int duckPct = static_cast<int>(std::round(engine->getAutoDuckAmount() * 100.0f));
-        row(box.top + 222.0f, box.top + 246.0f, (duckPct > 0) ? (juce::String("[DUCK ") + juce::String(duckPct) + "%] Auto-Duck Tail Cleaner") : juce::String("[OFF] Auto-Duck Tail Cleaner"),
-            (duckPct > 0) ? colRGB(0x5EFFB2, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
+        row(ry, ry + rh, (duckPct > 0) ? (juce::String("[DUCK ") + juce::String(duckPct) + "%] Auto-Duck Tail Cleaner") : juce::String("[OFF] Auto-Duck Tail Cleaner"),
+            (duckPct > 0) ? colRGB(0x5EFFB2, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
         int gatePct = static_cast<int>(std::round(engine->getSmartGateAmount() * 100.0f));
-        row(box.top + 248.0f, box.top + 272.0f, (gatePct > 0) ? (juce::String("[GATE ") + juce::String(gatePct) + "%] Smart Vocal Noise Gate") : juce::String("[OFF] Smart Vocal Noise Gate"),
-            (gatePct > 0) ? colRGB(0x7AD7FF, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
+        row(ry, ry + rh, (gatePct > 0) ? (juce::String("[GATE ") + juce::String(gatePct) + "%] Smart Vocal Noise Gate") : juce::String("[OFF] Smart Vocal Noise Gate"),
+            (gatePct > 0) ? colRGB(0x7AD7FF, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
+        int deBrPct = static_cast<int>(std::round(engine->getDeBreathAmount() * 100.0f));
+        row(ry, ry + rh, (deBrPct > 0) ? (juce::String("[DE-BR ") + juce::String(deBrPct) + "%] Vocal De-Breath Cleaner") : juce::String("[OFF] Vocal De-Breath Cleaner"),
+            (deBrPct > 0) ? colRGB(0xFF9CD6, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
         int pMode = engine->getPumpMode();
-        row(box.top + 274.0f, box.top + 298.0f, juce::String("[PUMP] Live Sidechain Pulse: ") + kPumpNames[pMode],
-            (pMode > 0) ? colRGB(0xC77DFF, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
-        row(box.top + 300.0f, box.top + 324.0f, juce::String(engine->isLimiterEnabled() ? "[ON] " : "[OFF] ") + "Master Soft Safety Limiter",
-            engine->isLimiterEnabled() ? colRGB(0xFFAB1F, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
-        row(box.top + 326.0f, box.top + 350.0f, juce::String(engine->isChainOverlapFx() ? "[CHAIN] " : "[PARL] ") + "Chain Overlapping FX (A -> B)",
-            engine->isChainOverlapFx() ? colRGB(0x00FF9F, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
-        row(box.top + 352.0f, box.top + 376.0f, juce::String(engine->isAutoCaptureOnPlay() ? "[AUTO] " : "[OFF] ") + "Auto-Capture on DAW Play",
-            engine->isAutoCaptureOnPlay() ? colRGB(0xFF7AE5, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
-        row(box.top + 378.0f, box.top + 402.0f, juce::String("[STYLE] Genre: ") + kGenreStyleNames[engine->getPresetGenre()],
-            colRGB(0xFFD15C, 1.0f));
-        row(box.top + 404.0f, box.top + 428.0f, juce::String(engine->isWetLowCut() ? "[HPF ON] " : "[OFF] ") + "Wet Low-Cut 90Hz (Mud Cleaner)",
-            engine->isWetLowCut() ? colRGB(0x5EFFB2, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
-        row(box.top + 430.0f, box.top + 454.0f, juce::String(engine->isAutoGainMatch() ? "[MATCH ON] " : "[OFF] ") + "Auto-Gain Match (Equal-Loudness A/B)",
-            engine->isAutoGainMatch() ? colRGB(0x36F9D8, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f));
-        row(box.top + 456.0f, box.top + 480.0f, juce::String("[NORM] Normalize Audio Clip (-1.0 dBFS)"),
-            (engine->getCapturedFrames() > 0) ? colRGB(0x18E8B5, 1.0f) : colF(0.55f, 0.52f, 0.68f, 0.65f));
-        row(box.top + 482.0f, box.top + 506.0f,
+        row(ry, ry + rh, juce::String("[PUMP] Live Sidechain Pulse: ") + kPumpNames[pMode],
+            (pMode > 0) ? colRGB(0xC77DFF, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isLimiterEnabled() ? "[ON] " : "[OFF] ") + "Master Soft Safety Limiter",
+            engine->isLimiterEnabled() ? colRGB(0xFFAB1F, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isChainOverlapFx() ? "[CHAIN] " : "[PARL] ") + "Chain Overlapping FX (A -> B)",
+            engine->isChainOverlapFx() ? colRGB(0x00FF9F, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isAutoCaptureOnPlay() ? "[AUTO] " : "[OFF] ") + "Smart Listen on DAW Play",
+            engine->isAutoCaptureOnPlay() ? colRGB(0xFF7AE5, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
+        row(ry, ry + rh, juce::String("[STYLE] Genre: ") + kGenreStyleNames[engine->getPresetGenre()],
+            colRGB(0xFFD15C, 1.0f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isWetLowCut() ? "[HPF ON] " : "[OFF] ") + "Wet Low-Cut 90Hz (Mud Cleaner)",
+            engine->isWetLowCut() ? colRGB(0x5EFFB2, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
+        row(ry, ry + rh, juce::String(engine->isAutoGainMatch() ? "[MATCH ON] " : "[OFF] ") + "Auto-Gain Match (Equal-Loudness A/B)",
+            engine->isAutoGainMatch() ? colRGB(0x36F9D8, 1.0f) : colF(0.88f, 0.86f, 0.96f, 0.92f)); ry += rh;
+        row(ry, ry + rh, juce::String("[NORM] Normalize Audio Clip (-1.0 dBFS)"),
+            (engine->getCapturedFrames() > 0) ? colRGB(0x18E8B5, 1.0f) : colF(0.55f, 0.52f, 0.68f, 0.65f)); ry += rh;
+        row(ry, ry + rh,
             (defaultSavedFlash > 0.0f) ? juce::String("[SAVED!] Default Settings Stored") : juce::String("[SAVE] Save Current Settings as Default"),
             (defaultSavedFlash > 0.0f) ? colRGB(0x5EFFB2, 1.0f) : colRGB(0xFFD15C, 1.0f));
 
@@ -2820,7 +2857,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
                       static_cast<int>(std::round(engine->getWetWidth() * 100.0f)),
                       engine->getMasterOutTrimDb(),
                       static_cast<int>(std::round(engine->getMacroTone() * 100.0f)));
-        drawTextFit(g, sMix, { box.left + 12.0f, box.top + 514.0f, box.right - 12.0f, box.bottom - 8.0f },
+        drawTextFit(g, sMix, { box.left + 12.0f, box.top + 506.0f, box.right - 12.0f, box.bottom - 6.0f },
                     9.8f, true, colF(0.68f, 0.64f, 0.84f, 0.92f));
     }
 }
@@ -2840,6 +2877,7 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
             getEffectPresetName(eff, 2),
             getEffectPresetName(eff, 3),
             "Apply to All Phrases",
+            "Apply to Phrase Ends Only",
             "Random Full-Song Presets",
             "Chain: Trap Lead Vox",
             "Chain: Hyperpop Glitch",
@@ -2885,6 +2923,7 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
         popupTitle = "TIMELINE QUICK ACTIONS";
         labels = {
             std::string("Paint All Words (") + kEffectMeta[eff].name + ")",
+            std::string("Paint Phrase Ends Only (") + kEffectMeta[eff].name + ")",
             "Quantize Regions to Beat",
             "Normalize Audio Clip (-1.0 dBFS)",
             "Trim Intro Silence",
@@ -3048,29 +3087,31 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
         if (idx == 0 && engine->getCapturedFrames() > 0) {
             engine->applyEffectToAllWords(eff);
         } else if (idx == 1 && engine->getCapturedFrames() > 0) {
-            engine->quantizeAllRegions();
+            engine->applyEffectToPhraseEnds(eff);
         } else if (idx == 2 && engine->getCapturedFrames() > 0) {
-            engine->normalizeCapture();
+            engine->quantizeAllRegions();
         } else if (idx == 3 && engine->getCapturedFrames() > 0) {
+            engine->normalizeCapture();
+        } else if (idx == 4 && engine->getCapturedFrames() > 0) {
             if (engine->trimLeadingSilence() > 0.0) {
                 viewStartSec = 0.0;
                 viewDurSec = std::max(2.0, engine->getCaptureSeconds());
                 cachedWordBounds = engine->getWordBoundsSnapshot();
                 cachedWordsFrames = engine->getCapturedFrames();
             }
-        } else if (idx == 4) {
+        } else if (idx == 5) {
             openPopup = PopupKind::None; popupItems.clear();
             triggerLoadVocalTakeKeepFx();
             return;
-        } else if (idx == 5 && engine->getCapturedFrames() > 0) {
+        } else if (idx == 6 && engine->getCapturedFrames() > 0) {
             openPopup = PopupKind::None; popupItems.clear();
             triggerExportToFolder();
             return;
-        } else if (idx == 6 && engine->getCapturedFrames() > 0) {
-            engine->applyRandomSongPreset();
         } else if (idx == 7 && engine->getCapturedFrames() > 0) {
+            engine->applyRandomSongPreset();
+        } else if (idx == 8 && engine->getCapturedFrames() > 0) {
             viewStartSec = 0.0; viewDurSec = std::max(2.0, engine->getCaptureSeconds());
-        } else if (idx == 8) {
+        } else if (idx == 9) {
             if (copiedSettings.valid && engine->getCapturedFrames() > 0) {
                 double s0 = 0.0, s1 = 0.0;
                 if (engine->detectWordBounds(contextClickSec, s0, s1)) {
@@ -3148,6 +3189,8 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
         } else if (idx == 4) {
             engine->applyEffectToAllWords(eff);
         } else if (idx == 5) {
+            engine->applyEffectToPhraseEnds(eff);
+        } else if (idx == 6) {
             engine->applyRandomSongPreset();
             viewStartSec = 0.0;
             viewDurSec = std::max(2.0, engine->getCaptureSeconds());
@@ -3157,8 +3200,8 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
                 engine->setLiveEffectId(activeEffect);
                 scrollTabIntoView(activeEffect);
             }
-        } else if (idx >= 6 && idx <= 10) {
-            engine->applyFactoryChain(idx - 6);
+        } else if (idx >= 7 && idx <= 11) {
+            engine->applyFactoryChain(idx - 7);
             if (engine->getCapturedFrames() > 0) {
                 viewStartSec = 0.0;
                 viewDurSec = std::max(2.0, engine->getCaptureSeconds());
@@ -3169,9 +3212,9 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
                 engine->setLiveEffectId(activeEffect);
                 scrollTabIntoView(activeEffect);
             }
-        } else if (idx >= 11 && idx <= 15) {
+        } else if (idx >= 12 && idx <= 16) {
             static const int kMappedSongs[5] = { 1, 2, 3, 4, 11 };
-            engine->applySongPreset(kMappedSongs[idx - 11]);
+            engine->applySongPreset(kMappedSongs[idx - 12]);
             viewStartSec = 0.0;
             viewDurSec = std::max(2.0, engine->getCaptureSeconds());
             PaintRegion pr;
@@ -3180,10 +3223,10 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
                 engine->setLiveEffectId(activeEffect);
                 scrollTabIntoView(activeEffect);
             }
-        } else if (idx == 16) {
+        } else if (idx == 17) {
             std::string savedName;
             engine->saveUserChainPreset(eff, savedName);
-        } else if (idx == 17) {
+        } else if (idx == 18) {
             juce::File startDir(juce::String::fromUTF8(DspEngine::getUserPresetDir().c_str()));
             presetChooser = std::make_unique<juce::FileChooser>(
                 "Save User Preset As",
@@ -3201,7 +3244,7 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
                     }
                     safeEd->presetChooser.reset();
                 });
-        } else if (idx == 18) {
+        } else if (idx == 19) {
             juce::File startDir(juce::String::fromUTF8(DspEngine::getUserPresetDir().c_str()));
             presetChooser = std::make_unique<juce::FileChooser>(
                 "Load VoxPaint Preset (.vxpreset)",
@@ -3232,8 +3275,8 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
                     }
                     safeEd->presetChooser.reset();
                 });
-        } else if (idx >= 19) {
-            size_t ui = static_cast<size_t>(idx - 19);
+        } else if (idx >= 20) {
+            size_t ui = static_cast<size_t>(idx - 20);
             if (ui < cachedUserPresets.size() && engine->loadUserPreset(cachedUserPresets[ui])) {
                 viewStartSec = 0.0;
                 viewDurSec = std::max(2.0, engine->getCaptureSeconds());
@@ -3300,6 +3343,7 @@ void VoxPaintEditor::updateHoverBtn(float x, float y) {
     else if (rcTonePill.contains(x, y)) hoverBtn = 32;
     else if (rcWidthPill.contains(x, y)) hoverBtn = 34;
     else if (rcPaintAllBtn.contains(x, y)) hoverBtn = 30;
+    else if (rcPaintEndsBtn.contains(x, y)) hoverBtn = 36;
     else hoverBtn = 0;
 
     hoverKnobSlot = -1;
@@ -3608,6 +3652,17 @@ void VoxPaintEditor::mouseMove(const juce::MouseEvent& e) {
         for (size_t i = 0; i < popupItems.size(); ++i) if (popupItems[i].rc.contains(mouseX, mouseY)) { hoverPopupIdx = static_cast<int>(i); break; }
     }
 
+    if (e.mods.isAltDown() && dragMode == DragMode::None && openPopup == PopupKind::None &&
+        !showHelpModal && !showSettingsModal && engine && engine->getCapturedFrames() > 0 &&
+        !engine->isCapturing() && rcStage.contains(mouseX, mouseY) && !isOverStageControl(mouseX, mouseY)) {
+        double nowMs = juce::Time::getMillisecondCounterHiRes();
+        if (std::abs(mouseX - lastScrubX) >= 6.0f && (nowMs - lastScrubMs) >= 135.0) {
+            lastScrubMs = nowMs;
+            lastScrubX = mouseX;
+            engine->scrubAtSec(xToSec(mouseX), 0.22);
+        }
+    }
+
     updateActiveCursor();
     repaint();
 }
@@ -3627,7 +3682,7 @@ bool VoxPaintEditor::isOverStageControl(float x, float y) const {
         RectF{ rcTimelineScroll.left, rcTimelineScroll.top - 4.0f, rcTimelineScroll.right, rcTimelineScroll.bottom + 4.0f }.contains(x, y))
         return true;
     if (engine && engine->getCapturedFrames() > 0 && engine->getRegionsSnapshot().empty() &&
-        (rcSurpriseBtn.contains(x, y) || rcPaintAllBtn.contains(x, y)))
+        (rcSurpriseBtn.contains(x, y) || rcPaintAllBtn.contains(x, y) || rcPaintEndsBtn.contains(x, y)))
         return true;
     for (const auto& ph : pillHits) {
         if (ph.rcPill.contains(x, y) || ph.rcLeftHandle.contains(x, y) || ph.rcRightHandle.contains(x, y) ||
@@ -3687,6 +3742,13 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
 
     if (e.mods.isPopupMenu()) {
         pressedBtn = 0;
+        if (rcCapture.contains(x, y)) {
+            bool stopping = engine->isCapturing();
+            engine->toggleCapture();
+            viewStartSec = 0.0;
+            if (stopping) viewDurSec = std::max(2.0, engine->getCaptureSeconds());
+            repaint(); return;
+        }
         if (rcPlay.contains(x, y)) { engine->setWithSongMode(!engine->isWithSongMode()); repaint(); return; }
         if (rcBypassBtn.contains(x, y)) { processor.setBypassFromUi(!engine->isBypassed()); repaint(); return; }
         if (rcDragOut.contains(x, y)) { triggerExportToFolder(); repaint(); return; }
@@ -3744,46 +3806,52 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
     if (showSettingsModal) {
         RectF box{ kUiWidth * 0.5f - 205.0f, kUiHeight * 0.5f - 278.0f, kUiWidth * 0.5f + 205.0f, kUiHeight * 0.5f + 278.0f };
         if (box.contains(x, y)) {
-            if (y < box.top + 65.0f)       engine->setHostSyncBpm(!engine->isHostSyncBpm());
-            else if (y < box.top + 91.0f)  engine->setLoopPlayback(!engine->isLoopPlayback());
-            else if (y < box.top + 117.0f) engine->setWithSongMode(!engine->isWithSongMode());
-            else if (y < box.top + 143.0f) engine->setFollowHostTransport(!engine->isFollowHostTransport());
-            else if (y < box.top + 169.0f) engine->setExportMode((engine->getExportMode() + 1) % 3);
-            else if (y < box.top + 195.0f) engine->setExport24Bit(!engine->isExport24Bit());
-            else if (y < box.top + 221.0f) engine->setSnapMode((engine->getSnapMode() + 1) % 4);
-            else if (y < box.top + 247.0f) {
+            int rIdx = static_cast<int>(std::floor((y - (box.top + 38.0f)) / 24.0f));
+            if (rIdx == 0)      engine->setHostSyncBpm(!engine->isHostSyncBpm());
+            else if (rIdx == 1) engine->setLoopPlayback(!engine->isLoopPlayback());
+            else if (rIdx == 2) engine->setWithSongMode(!engine->isWithSongMode());
+            else if (rIdx == 3) engine->setFollowHostTransport(!engine->isFollowHostTransport());
+            else if (rIdx == 4) engine->setExportMode((engine->getExportMode() + 1) % 3);
+            else if (rIdx == 5) engine->setExport24Bit(!engine->isExport24Bit());
+            else if (rIdx == 6) engine->setSnapMode((engine->getSnapMode() + 1) % 4);
+            else if (rIdx == 7) {
                 float curD = engine->getAutoDuckAmount();
                 float nextD = (curD < 0.1f) ? 0.35f : ((curD < 0.5f) ? 0.65f : ((curD < 0.8f) ? 0.90f : 0.0f));
                 engine->setAutoDuckAmount(nextD);
                 engine->renderAllLanes();
-            } else if (y < box.top + 273.0f) {
+            } else if (rIdx == 8) {
                 float curG = engine->getSmartGateAmount();
                 float nextG = (curG < 0.1f) ? 0.25f : ((curG < 0.4f) ? 0.55f : ((curG < 0.7f) ? 0.85f : 0.0f));
                 engine->setSmartGateAmount(nextG);
                 engine->renderAllLanes();
-            } else if (y < box.top + 299.0f) {
+            } else if (rIdx == 9) {
+                float curB = engine->getDeBreathAmount();
+                float nextB = (curB < 0.1f) ? 0.35f : ((curB < 0.5f) ? 0.65f : ((curB < 0.8f) ? 0.90f : 0.0f));
+                engine->setDeBreathAmount(nextB);
+                engine->renderAllLanes();
+            } else if (rIdx == 10) {
                 engine->setPumpMode((engine->getPumpMode() + 1) % 4);
-            } else if (y < box.top + 325.0f) {
+            } else if (rIdx == 11) {
                 engine->setLimiterEnabled(!engine->isLimiterEnabled());
-            } else if (y < box.top + 351.0f) {
+            } else if (rIdx == 12) {
                 engine->setChainOverlapFx(!engine->isChainOverlapFx());
                 engine->renderAllLanes();
-            } else if (y < box.top + 377.0f) {
+            } else if (rIdx == 13) {
                 engine->setAutoCaptureOnPlay(!engine->isAutoCaptureOnPlay());
-            } else if (y < box.top + 403.0f) {
+            } else if (rIdx == 14) {
                 engine->setPresetGenre((engine->getPresetGenre() + 1) % 6);
-            } else if (y < box.top + 429.0f) {
+            } else if (rIdx == 15) {
                 engine->setWetLowCut(!engine->isWetLowCut());
                 engine->renderAllLanes();
-            } else if (y < box.top + 455.0f) {
+            } else if (rIdx == 16) {
                 engine->setAutoGainMatch(!engine->isAutoGainMatch());
                 engine->renderAllLanes();
-            } else if (y < box.top + 481.0f) {
+            } else if (rIdx == 17) {
                 if (engine->normalizeCapture()) {
                     cachedWordBounds = engine->getWordBoundsSnapshot();
                     cachedWordsFrames = engine->getCapturedFrames();
                 }
-            } else if (y < box.top + 507.0f) {
+            } else if (rIdx == 18) {
                 if (engine->saveUserDefaults()) defaultSavedFlash = 1.8f;
             }
         } else {
@@ -3867,7 +3935,7 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
 
     if (rcCapture.contains(x, y)) {
         bool stopping = engine->isCapturing();
-        engine->toggleCapture();
+        engine->toggleListen(true);
         viewStartSec = 0.0;
         if (stopping) viewDurSec = std::max(2.0, engine->getCaptureSeconds());
         repaint(); return;
@@ -3973,6 +4041,10 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
             }
             if (rcPaintAllBtn.contains(x, y) && activeEffect >= 0) {
                 engine->applyEffectToAllWords(activeEffect);
+                repaint(); return;
+            }
+            if (rcPaintEndsBtn.contains(x, y) && activeEffect >= 0) {
+                engine->applyEffectToPhraseEnds(activeEffect);
                 repaint(); return;
             }
         }
