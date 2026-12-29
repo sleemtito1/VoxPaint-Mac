@@ -195,9 +195,10 @@ void VoxPaintEditor::updateLayout() {
     rcClear     = { ux - 78.0f, 14.0f, ux, 38.0f }; ux -= 84.0f;
     rcRedo      = { ux - 26.0f, 14.0f, ux, 38.0f }; ux -= 30.0f;
     rcUndo      = { ux - 26.0f, 14.0f, ux, 38.0f }; ux -= 34.0f;
-    rcBypassBtn = { ux - 52.0f, 14.0f, ux, 38.0f }; ux -= 58.0f;
-    rcVibeBtn   = { ux - 74.0f, 14.0f, ux, 38.0f }; ux -= 80.0f;
-    rcSnapBtn   = { ux - 58.0f, 14.0f, ux, 38.0f };
+    rcBypassBtn   = { ux - 52.0f, 14.0f, ux, 38.0f }; ux -= 58.0f;
+    rcVibeBtn     = { ux - 74.0f, 14.0f, ux, 38.0f }; ux -= 80.0f;
+    rcSnapBtn     = { ux - 58.0f, 14.0f, ux, 38.0f }; ux -= 64.0f;
+    rcSongModeBtn = { ux - 108.0f, 14.0f, ux, 38.0f };
 
     float tx = w - 24.0f;
     rcDragOut   = { tx - 148.0f, 48.0f, tx - 4.0f, 84.0f };
@@ -1044,7 +1045,7 @@ void VoxPaintEditor::drawKnobValuePill(juce::Graphics& g, const InspectorSlot& s
     } else if (eff == kDeepVox && slot.slotId == 0) {
         std::snprintf(vBuf, sizeof(vBuf), "%.0f st", std::round(-3.0 - static_cast<double>(v) * 12.0));
     } else if (eff == kHighVox && slot.slotId == 0) {
-        std::snprintf(vBuf, sizeof(vBuf), "+%.1f st", 7.0f + v * 5.0f);
+        std::snprintf(vBuf, sizeof(vBuf), "+%.0f st", evalHighVoxSemitones(v));
     } else {
         std::snprintf(vBuf, sizeof(vBuf), "%d%%", static_cast<int>(std::round(v * 100.0f)));
     }
@@ -1678,6 +1679,24 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
     };
 
     // Top-Right Utility Pills
+    {
+        bool withSong = engine->isWithSongMode();
+        RectF rSm = shiftBtn(rcSongModeBtn, 35);
+        g.setColour(colF(0.055f, 0.042f, 0.105f, 0.96f));
+        g.fillRoundedRectangle(rSm.j(), 12.0f);
+        g.setColour(colF(0.32f, 0.27f, 0.50f, hoverBtn == 35 ? 0.85f : 0.45f));
+        g.drawRoundedRectangle(rSm.j(), 12.0f, 1.0f);
+        float splitX = rSm.left + rSm.w() * 0.41f;
+        RectF rSolo{ rSm.left + 2.0f, rSm.top + 2.0f, splitX - 1.0f, rSm.bottom - 2.0f };
+        RectF rSong{ splitX + 1.0f, rSm.top + 2.0f, rSm.right - 2.0f, rSm.bottom - 2.0f };
+        if (!withSong) {
+            drawAcrylicKey3D(g, rSolo, 10.0f, 0x12D0F5, true, hoverBtn == 35, pressedBtn == 35, 0.96f);
+        } else {
+            drawAcrylicKey3D(g, rSong, 10.0f, 0x9E75FF, true, hoverBtn == 35, pressedBtn == 35, 0.96f);
+        }
+        drawTextFit(g, "Solo", rSolo, 9.5f, true, !withSong ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colF(0.72f, 0.70f, 0.84f, 0.82f));
+        drawTextFit(g, "With song", rSong, 9.5f, true, withSong ? colF(0.04f, 0.03f, 0.08f, 1.0f) : colF(0.72f, 0.70f, 0.84f, 0.82f));
+    }
 
     int curSnap = engine->getSnapMode();
     const char* snapLabels[4] = { "Snap", "1/4", "1/8", "1/16" };
@@ -2330,6 +2349,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
 
             uint32_t c = kEffectMeta[rg.effectId].colorRGB;
             bool isSel = (rg.id == selRegId);
+            bool activeNow = (playingNow || capNow) && !rg.muted && phSecNow >= rg.startSec && phSecNow <= rg.endSec;
             bool isMulti = (std::find(multiSelectedIds.begin(), multiSelectedIds.end(), rg.id) != multiSelectedIds.end());
             bool isChained = (chainSrcIdx[ri] >= 0);
             bool compactIconOnly = (!isSel && (x1 - x0) < 58.0f);
@@ -2342,9 +2362,19 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             float pillY = rcStage.bottom - 58.0f - lane * 20.0f;
             RectF rcPill{ pillX0, pillY, pillX0 + spanW, pillY + 15.0f };
 
+            if (activeNow) {
+                float pGlow = 0.55f + 0.45f * std::sin(timeSec * 12.0f);
+                g.setColour(colRGB(c, 0.22f * pGlow));
+                g.fillRoundedRectangle(rcPill.left - 3.0f, rcPill.top - 2.5f, rcPill.w() + 6.0f, rcPill.h() + 5.0f, 10.0f);
+                g.setColour(colRGB(c, 0.14f * pGlow));
+                g.fillRoundedRectangle(x0, midY - maxAmp * 0.92f, std::max(4.0f, x1 - x0), maxAmp * 1.84f, 6.0f);
+            }
             float pillOp = rg.muted ? 0.36f : 0.96f;
-            drawAcrylicKey3D(g, rcPill, 7.5f, rg.muted ? 0x524A68 : c, !rg.muted, false, false, pillOp);
-            if (isMulti && !isSel) {
+            drawAcrylicKey3D(g, rcPill, 7.5f, rg.muted ? 0x524A68 : c, !rg.muted, activeNow, false, pillOp);
+            if (activeNow) {
+                g.setColour(colF(1.0f, 1.0f, 1.0f, 0.92f));
+                g.drawRoundedRectangle(rcPill.j(), 7.5f, 1.35f);
+            } else if (isMulti && !isSel) {
                 g.setColour(colRGB(0x36F9D8, 0.92f));
                 g.drawRoundedRectangle(rcPill.j(), 7.5f, 1.35f);
             } else if (rg.locked) {
@@ -2803,12 +2833,12 @@ void VoxPaintEditor::buildPopupItems(PopupKind kind, int eff, const EffectParams
     std::vector<std::string> labels;
     float anchorX = 0, anchorY = 0;
     if (kind == PopupKind::MorePresets) {
-        popupTitle = "FACTORY CHAINS & PRESETS";
+        popupTitle = std::string(kEffectMeta[eff].name) + " PRESETS & CHAINS";
         labels = {
-            "Default FX",
-            "Subtle / Tight",
-            "Wide / Lush",
-            "Extreme",
+            getEffectPresetName(eff, 0),
+            getEffectPresetName(eff, 1),
+            getEffectPresetName(eff, 2),
+            getEffectPresetName(eff, 3),
             "Apply to All Phrases",
             "Random Full-Song Presets",
             "Chain: Trap Lead Vox",
@@ -3263,6 +3293,7 @@ void VoxPaintEditor::updateHoverBtn(float x, float y) {
     else if (rcVibeBtn.contains(x, y)) hoverBtn = 21;
     else if (rcBypassBtn.contains(x, y)) hoverBtn = 22;
     else if (rcSnapBtn.contains(x, y)) hoverBtn = 23;
+    else if (rcSongModeBtn.contains(x, y)) hoverBtn = 35;
     else if (rcSig.contains(x, y)) hoverBtn = 24;
     else if (rcWetPill.contains(x, y)) hoverBtn = 27;
     else if (rcOutPill.contains(x, y)) hoverBtn = 28;
@@ -3767,6 +3798,12 @@ void VoxPaintEditor::mouseDown(const juce::MouseEvent& e) {
         return;
     }
 
+    if (rcSongModeBtn.contains(x, y)) {
+        bool wantSong = (x >= rcSongModeBtn.left + rcSongModeBtn.w() * 0.41f);
+        if (wantSong == engine->isWithSongMode()) wantSong = !wantSong;
+        engine->setWithSongMode(wantSong);
+        repaint(); return;
+    }
     if (rcSnapBtn.contains(x, y))   { engine->setSnapMode((engine->getSnapMode() + 1) % 4); repaint(); return; }
     if (rcVibeBtn.contains(x, y)) {
         engine->applyRandomSongPreset();

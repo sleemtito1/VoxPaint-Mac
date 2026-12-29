@@ -181,7 +181,7 @@ private:
     std::vector<std::string> cachedUserPresets;
 
     RectF rcLogo{}, rcSig{}, rcWetPill{}, rcOutPill{}, rcTonePill{}, rcWidthPill{};
-    RectF rcSnapBtn{}, rcVibeBtn{}, rcBypassBtn{}, rcUndo{}, rcRedo{}, rcClear{}, rcBpm{}, rcHelp{}, rcSettings{};
+    RectF rcSongModeBtn{}, rcSnapBtn{}, rcVibeBtn{}, rcBypassBtn{}, rcUndo{}, rcRedo{}, rcClear{}, rcBpm{}, rcHelp{}, rcSettings{};
     RectF rcCapture{}, rcPlay{}, rcDragOut{};
     RectF rcScrollLeft{}, rcScrollRight{}, rcCarousel{};
     RectF rcFilterBtns[6]{};

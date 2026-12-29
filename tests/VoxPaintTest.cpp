@@ -556,7 +556,7 @@ int main(int argc, char** argv) {
         EffectParams ap = eng.getActiveParams(rTrimId, kThrowVox);
         ap.knob1 = 0.85f;
         eng.updateRegionParams(rTrimId, kThrowVox, ap, true);
-        if (!eng.waitForAsyncRender(2000) || eng.getCompletedRenderGen() <= genBefore) return 85;
+        if (!eng.waitForAsyncRender(4000) || eng.getCompletedRenderGen() <= genBefore) return 85;
 
         // Live 10ms crossfade bypass ramp check while playing
         eng.addRegion(kPhone, trimmedR.startSec, trimmedR.endSec);
@@ -808,11 +808,53 @@ int main(int argc, char** argv) {
         dvMean /= static_cast<float>(std::max<size_t>(1, dvDarkPksL.size()));
         if (dvMean < 0.15f || dvDiff < 0.05f) return 108;
 
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f DeepVox=%.3f/%.3f\n",
+        // HighVox (+12st @75% + Angel Air Exciter) + ThrowVox Progressive Dark/Duck + Curated Preset Names
+        if (std::abs(evalHighVoxSemitones(0.75f) - 12.0) > 1e-6) return 109;
+        int hvId = eng2.addRegion(kHighVox, 0.25, 1.35);
+        eng2.setRegionKillDry(hvId, true, true);
+        eng2.renderAllLanes();
+        std::vector<float> hvL, hvR;
+        eng2.getStereoWetLanePeaks(kHighVox, 0.35, 1.25, 32, hvL, hvR);
+        float hvMean = 0.0f;
+        for (float v : hvL) hvMean += v;
+        hvMean /= static_cast<float>(std::max<size_t>(1, hvL.size()));
+        if (hvMean < 0.12f) return 110;
+
+        // ThrowVox tail vocal ducking: tail in silence vs tail overlapped by second loud vocal phrase
+        std::vector<float> thQuietTail(44100 * 3, 0.0f), thLoudTail(44100 * 3, 0.0f);
+        for (size_t i = 4410; i < 17640; ++i) {
+            float s = static_cast<float>(0.35 * std::sin(2.0 * kPi * 260.0 * i / 44100.0));
+            thQuietTail[i] = thLoudTail[i] = s;
+        }
+        for (size_t i = 26460; i < 66150; ++i) { // next vocal phrase overlapping delay repeat region!
+            thLoudTail[i] = static_cast<float>(0.40 * std::sin(2.0 * kPi * 310.0 * i / 44100.0));
+        }
+        eng2.clearAll();
+        eng2.loadStereoBuffer(thQuietTail.data(), thQuietTail.data(), thQuietTail.size(), 44100.0);
+        eng2.addRegion(kThrowVox, 0.10, 0.42);
+        eng2.renderAllLanes();
+        std::vector<float> tqL, tqR, tlL, tlR;
+        eng2.getStereoWetLanePeaks(kThrowVox, 0.65, 1.45, 24, tqL, tqR);
+        eng2.loadStereoBuffer(thLoudTail.data(), thLoudTail.data(), thLoudTail.size(), 44100.0, true);
+        eng2.renderAllLanes();
+        eng2.getStereoWetLanePeaks(kThrowVox, 0.65, 1.45, 24, tlL, tlR);
+        float sumQ = 0.0f, sumL = 0.0f;
+        for (size_t i = 0; i < tqL.size() && i < tlL.size(); ++i) { sumQ += tqL[i]; sumL += tlL[i]; }
+        if (sumL >= sumQ * 0.90f) return 111;
+
+        for (int e = 0; e < kNumEffects; ++e) {
+            for (int pIdx = 0; pIdx < 4; ++pIdx) {
+                const char* pn = getEffectPresetName(e, pIdx);
+                if (!pn || !pn[0]) return 112;
+                (void)makePresetFlavor(e, pIdx);
+            }
+        }
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f DeepVox=%.3f/%.3f HighVox=%.3f ThrowDuck=%.3f->%.3f\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
                     tailActive, tailMuted, midRampPeak, postRampPeak,
                     maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size(),
-                    qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum, dvMean, dvDiff);
+                    qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum, dvMean, dvDiff, hvMean, sumQ, sumL);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

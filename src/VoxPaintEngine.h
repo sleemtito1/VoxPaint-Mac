@@ -548,7 +548,7 @@ inline EffectParams makeDefaultParams(int effectId) {
             p.knob1 = 0.75f; p.knob2 = 0.50f; p.knob3 = 0.24f; p.knob4 = 0.16f; p.level = 0.78f;
             break;
         case kHighVox:
-            p.knob1 = 0.76f; p.knob2 = 0.65f; p.knob3 = 0.62f; p.knob4 = 0.30f; p.level = 0.80f;
+            p.knob1 = 0.75f; p.knob2 = 0.62f; p.knob3 = 0.65f; p.knob4 = 0.36f; p.level = 0.78f;
             break;
         case kTapeStop:
             p.dropA = 1; p.dropB = 8;
@@ -627,9 +627,67 @@ inline EffectParams makeDefaultParams(int effectId) {
     return p;
 }
 
+inline double evalHighVoxSemitones(float knob1) {
+    return std::round(3.0 + static_cast<double>(std::clamp(knob1, 0.0f, 1.0f)) * 12.0);
+}
+
+inline const char* getEffectPresetName(int effectId, int presetIdx) {
+    static constexpr const char* kPresets[kNumEffects][4] = {
+        /* 0 Backverb   */ { "1-Bar Vocal Swell",    "Ghost Tremolo 1/16",  "Massive Dark Hall",    "Tight Pre-Throw" },
+        /* 1 StutterVox */ { "8x Build Stutter",     "Trap Roll (4x 1/16)", "Wide Stereo Stutter",  "Hyper 16x Wash" },
+        /* 2 ThrowVox   */ { "1/4 DOT Tape Throw",   "Slap Dark Echo (1/8)","Spaced 1/2 Ping-Pong", "Endless Dub Throw" },
+        /* 3 DeepVox    */ { "Clean Octave (-12st)",  "Chest Growl (-7st)",  "Dark Titan Sub",       "Warm Radio (-5st)" },
+        /* 4 HighVox    */ { "Angel Octave (+12st)", "Fifth Harm (+7st)",   "Silk Shimmer Choir",   "Bright Air Layer" },
+        /* 5 TapeStop   */ { "Default Brake (1/4)",  "Fast DJ Cut (1/8)",   "Vinyl Meltdown (1/2)", "Half-Speed Floor" },
+        /* 6 Doubler    */ { "Wide Pop Double",      "Tight Subtle Stack",  "Chorus Microshift",    "Ultra Wide Hook" },
+        /* 7 Phone      */ { "Warm Walkie Radio",    "AM Lo-Fi Crisp",      "Overdriven Megaphone", "Crunchy Fuzz Comms" },
+        /* 8 Chop       */ { "Even 1/16 Trance",     "Syncopated Bounce",   "Ramp Acceleration",    "Triplet Chop Gate" },
+        /* 9 Rise       */ { "+12 Octave Lift",      "Tight +5 Pitch Up",   "Shifting +7 Riser",    "Wide Wash Climb" },
+        /*10 Freeze     */ { "Glass Pad Freeze",     "Subtle Halo Hold",    "Shimmer Cloud",        "Infinite Cathedral" },
+        /*11 Warp       */ { "Alien Ring Mod",       "Detuned Cyber",       "Metallic Robot",       "Heavy Warp Core" },
+        /*12 Panning    */ { "Smooth 1/8 Sweep",     "Subtle Auto-Pan",     "Hard L/R Pong",        "Fast 1/16 Tracer" },
+        /*13 Prism      */ { "Octave +5 Shimmer",    "Angel Triad Stack",   "Sus4 Dream Bell",      "Full Choir Prism" },
+        /*14 Formant    */ { "Natural Throat",       "Warm Deep Chest",     "Bright Chipmunk Lift", "Extreme Morph" },
+        /*15 Harmony    */ { "3rd+5th Hook Stack",   "Minor R&B Choir",     "Power 5th+Octave",     "Full 4-Voice Chord" },
+        /*16 Drive      */ { "Warm Tape Glue",       "Subtle Console",      "Crunch Vocal Edge",    "Aggressive Lo-Bit" },
+        /*17 Orbit8D    */ { "Circular 8D Head",     "Tight Circle",        "Figure-8 Wide",        "Deep Spiral Space" },
+        /*18 Slapback   */ { "90ms Studio Slap",     "Elvis 60ms Tape",     "Dark 120ms Throwback", "Wide Stereo Slap" },
+        /*19 Glitch     */ { "Rev Roll 1/16",        "Ping Cut Stutter",    "Octave Jump Cyber",    "Maximum Chaos 1/32" },
+        /*20 AirDeEss   */ { "Silky Air + De-Ess",   "Soft De-Ess Only",    "Crisp Pop Presence",   "Warmth Exciter" },
+        /*21 Shimmer    */ { "Octave Up Cathedral",  "Angel +5 Choir",      "Dual +- Octaves",      "Dark +12 Bloom" },
+        /*22 JetSweep   */ { "Slow Jet Flange",      "Subtle 1-Bar Phase",  "Jet Up Riser",         "Dual Stereo Sweep" },
+        /*23 SubDrop    */ { "808 Sub Anchor",       "Soft Low Glue",       "Dirty Growl Sub",      "Cinema Boom Drop" }
+    };
+    return kPresets[std::clamp(effectId, 0, kNumEffects - 1)][std::clamp(presetIdx, 0, 3)];
+}
+
 inline EffectParams makePresetFlavor(int effectId, int presetIdx) {
     EffectParams p = makeDefaultParams(effectId);
     if (presetIdx <= 0) return p;
+    if (effectId == kDeepVox) {
+        if (presetIdx == 1) { p.knob1 = 0.34f; p.knob2 = 0.62f; p.knob3 = 0.52f; p.knob4 = 0.22f; p.level = 0.84f; } // -7st Growl
+        else if (presetIdx == 2) { p.knob1 = 0.92f; p.knob2 = 0.88f; p.knob3 = 0.42f; p.knob4 = 0.38f; p.level = 0.88f; } // Dark Titan (-14st)
+        else { p.knob1 = 0.17f; p.knob2 = 0.44f; p.knob3 = 0.35f; p.knob4 = 0.10f; p.level = 0.72f; } // -5st Warm Radio
+        return p;
+    }
+    if (effectId == kHighVox) {
+        if (presetIdx == 1) { p.knob1 = 0.333f; p.knob2 = 0.52f; p.knob3 = 0.48f; p.knob4 = 0.28f; p.level = 0.74f; } // +7st Fifth Harm
+        else if (presetIdx == 2) { p.knob1 = 0.75f; p.knob2 = 0.88f; p.knob3 = 0.72f; p.knob4 = 0.68f; p.level = 0.82f; } // Silk Shimmer Choir
+        else { p.knob1 = 0.75f; p.knob2 = 0.70f; p.knob3 = 0.90f; p.knob4 = 0.22f; p.level = 0.84f; } // Bright Air Layer
+        return p;
+    }
+    if (effectId == kTapeStop) {
+        if (presetIdx == 1) { p.dropA = 0; p.dropB = 4; p.knob1 = 0.42f; p.knob4 = 0.0f; p.level = 0.92f; } // Fast 1/8 DJ
+        else if (presetIdx == 2) { p.dropA = 2; p.dropB = 14; p.knob1 = 0.68f; p.knob3 = 0.48f; p.knob4 = 0.0f; p.level = 0.88f; } // Vinyl Meltdown
+        else { p.dropA = 1; p.dropB = 8; p.knob1 = 0.58f; p.knob4 = 0.62f; p.level = 0.86f; } // Half-Speed Floor
+        return p;
+    }
+    if (effectId == kThrowVox) {
+        if (presetIdx == 1) { p.dropA = 1; p.knob1 = 0.44f; p.knob2 = 0.42f; p.knob3 = 0.68f; p.knob4 = 0.24f; p.level = 0.78f; }
+        else if (presetIdx == 2) { p.dropA = 4; p.knob1 = 0.58f; p.knob2 = 0.66f; p.knob3 = 0.78f; p.knob4 = 0.52f; p.level = 0.85f; }
+        else { p.dropA = 3; p.knob1 = 0.78f; p.knob2 = 0.54f; p.knob3 = 0.86f; p.knob4 = 0.68f; p.level = 0.90f; }
+        return p;
+    }
     if (presetIdx == 1) {
         p.knob1 = std::max(0.18f, p.knob1 * 0.68f);
         p.knob2 = std::min(0.85f, p.knob2 + 0.10f);
@@ -638,7 +696,6 @@ inline EffectParams makePresetFlavor(int effectId, int presetIdx) {
         p.level = 0.68f;
         if (effectId == kBackverb) { p.dropA = 1; p.dropB = 10; }
         if (effectId == kStutterVox) { p.dropA = 1; p.dropB = 3; }
-        if (effectId == kThrowVox) { p.dropA = 5; }
     } else if (presetIdx == 2) {
         p.knob1 = std::min(0.92f, p.knob1 + 0.20f);
         p.knob2 = 0.74f;
@@ -647,12 +704,10 @@ inline EffectParams makePresetFlavor(int effectId, int presetIdx) {
         p.level = 0.88f;
         if (effectId == kBackverb) { p.dropA = 3; p.dropB = 7; }
         if (effectId == kStutterVox) { p.dropA = 3; p.dropB = 4; }
-        if (effectId == kThrowVox) { p.dropA = 2; }
     } else {
         p.knob1 = 0.88f; p.knob2 = 0.80f; p.knob3 = 0.82f; p.knob4 = 0.78f; p.level = 0.96f;
-        if (effectId == kBackverb) { p.dropA = 2; p.dropB = 10; }
+        if (effectId == kBackverb) { p.dropA = 0; p.dropB = 0; p.level = 0.76f; }
         if (effectId == kStutterVox) { p.dropA = 4; p.dropB = 5; }
-        if (effectId == kThrowVox) { p.dropA = 3; }
     }
     return p;
 }
@@ -1540,7 +1595,7 @@ public:
                     wetL = dL * 0.72f + vL * p.knob3 * 0.55f;
                     wetR = dR * 0.72f + vR * p.knob3 * 0.55f;
                 } else if (eff == kDeepVox || eff == kHighVox || eff == kSubDrop || eff == kDoubler || eff == kPrism || eff == kHarmony || eff == kRise) {
-                    double semi = (eff == kDeepVox) ? std::round(-3.0 - p.knob1 * 12.0) : ((eff == kHighVox) ? 12.0 : ((eff == kSubDrop) ? -12.0 : ((eff == kHarmony || eff == kPrism) ? 7.0 : 0.15)));
+                    double semi = (eff == kDeepVox) ? std::round(-3.0 - p.knob1 * 12.0) : ((eff == kHighVox) ? evalHighVoxSemitones(p.knob1) : ((eff == kSubDrop) ? -12.0 : ((eff == kHarmony || eff == kPrism) ? 7.0 : 0.15)));
                     if (eff == kRise) {
                         liveState.ph1 = std::fmod(liveState.ph1 + (1.0 / (beatSec * 2.0 * sampleRate)), 1.0);
                         semi = 1.0 + liveState.ph1 * 11.0;
@@ -2617,7 +2672,7 @@ public:
         return completedRenderGen.load();
     }
 
-    bool waitForAsyncRender(int maxWaitMs = 2000) {
+    bool waitForAsyncRender(int maxWaitMs = 4000) {
         uint64_t want = renderGen.load();
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(10, maxWaitMs));
         std::unique_lock<std::mutex> lk(asyncDoneMtx);
@@ -4053,6 +4108,10 @@ private:
             }
             if (asyncStop.load()) break;
             seenGen = snap.gen;
+            if (snap.gen <= completedRenderGen.load()) {
+                asyncDoneCv.notify_all();
+                continue;
+            }
             RenderBuffers out;
             std::atomic<int> kAtom{ snap.keyIdx };
             std::atomic<int> sAtom{ snap.scaleIdx };
@@ -4993,14 +5052,14 @@ private:
                     for (size_t i = 0; i < writeSpan; ++i) {
                         wetPeak = std::max(wetPeak, std::max(std::abs(wetL[tailBase + i]), std::abs(wetR[tailBase + i])));
                     }
-                    float normGain = std::min(12.0f, (wordPeak * 1.15f) / wetPeak);
+                    float normGain = std::min(6.0f, (wordPeak * 1.12f) / wetPeak);
 
                     markCore(kBackverb, startOut, anchorOut);
                     for (size_t i = 0; i < writeSpan; ++i) {
                         size_t dst = startOut + i;
                         size_t srcRev = tailBase + (writeSpan - 1 - i);
                         double u = static_cast<double>(i) / static_cast<double>(writeSpan);
-                        float smoothIn = (u < 0.15) ? static_cast<float>(u / 0.15) : 1.0f;
+                        float smoothIn = (u < 0.20) ? static_cast<float>(0.5 - 0.5 * std::cos(kPi * (u / 0.20))) : 1.0f;
                         float env = static_cast<float>(std::pow(u, 1.85)) * smoothIn;
                         if (dst > srcAnchor && overlap > 0) {
                             float tailFade = static_cast<float>(anchorOut - dst) / static_cast<float>(overlap);
@@ -5080,11 +5139,11 @@ private:
                 }
 
                 case kThrowVox: {
-                    // Ping-Pong Stereo Delay Throws (with progressive tone darkening per repeat, DrawSwell style!)
+                    // Progressive Per-Tap Analog Tape Delay Throws + Vocal-Triggered Tail Ducking!
                     double mult = kThrowTimes[std::clamp(reg.params.dropA, 0, 6)].beatsOrMult;
                     size_t dlySamples = std::max<size_t>(1024, static_cast<size_t>((60.0 / curBpm) * mult * synthSr));
                     float fb = 0.28f + reg.params.knob1 * 0.58f;
-                    float delayMix = 0.40f + reg.params.knob3 * 0.60f;
+                    float delayMix = 0.42f + reg.params.knob3 * 0.58f;
                     size_t maxEchoEnd = std::min(total, s1 + dlySamples * 6);
                     size_t bufLen = maxEchoEnd - s0;
                     if (bufLen <= len) break;
@@ -5096,29 +5155,43 @@ private:
                         srcL[i] = chInL[s0 + i] * w;
                         srcR[i] = chInR[s0 + i] * w;
                     }
+                    Biquad tapHpL, tapHpR;
+                    tapHpL.setHighPass(synthSr, 230.0); tapHpR.setHighPass(synthSr, 230.0);
+                    tapHpL.processBlock(srcL); tapHpR.processBlock(srcR);
 
                     std::vector<float> dlyBufL(bufLen, 0.0f), dlyBufR(bufLen, 0.0f);
+                    double baseLpf = 1100.0 + reg.params.knob2 * reg.params.knob2 * 9600.0;
                     float tapGain = fb * delayMix;
+                    std::vector<float> progL = srcL, progR = srcR;
                     for (int tap = 1; tap <= 6; ++tap) {
                         size_t offset = static_cast<size_t>(tap) * dlySamples;
                         if (offset >= bufLen) break;
+                        double tapFc = std::max(480.0, baseLpf * std::pow(0.74, static_cast<double>(tap - 1)));
+                        Biquad tLpL, tLpR;
+                        tLpL.setLowPass(synthSr, tapFc); tLpR.setLowPass(synthSr, tapFc);
+                        tLpL.processBlock(progL); tLpR.processBlock(progR);
                         bool flip = (tap % 2 == 1);
-                        float gL = flip ? 0.92f : 0.36f;
-                        float gR = flip ? 0.36f : 0.92f;
+                        float gL = flip ? 0.94f : 0.34f;
+                        float gR = flip ? 0.34f : 0.94f;
                         for (size_t i = 0; i < len && (offset + i) < bufLen; ++i) {
-                            dlyBufL[offset + i] += srcL[i] * tapGain * gL;
-                            dlyBufR[offset + i] += srcR[i] * tapGain * gR;
+                            dlyBufL[offset + i] += progL[i] * tapGain * gL;
+                            dlyBufR[offset + i] += progR[i] * tapGain * gR;
                         }
                         tapGain *= fb;
                         if (tapGain < 0.015f) break;
                     }
 
-                    Biquad hpL, hpR, lpL, lpR;
-                    double lpfHz = 950.0 + reg.params.knob2 * reg.params.knob2 * 9800.0;
-                    hpL.setHighPass(synthSr, 220.0); hpR.setHighPass(synthSr, 220.0);
-                    lpL.setLowPass(synthSr, lpfHz); lpR.setLowPass(synthSr, lpfHz);
-                    hpL.processBlock(dlyBufL); hpR.processBlock(dlyBufR);
-                    lpL.processBlock(dlyBufL); lpR.processBlock(dlyBufR);
+                    // Automatic dry vocal ducking past the source word so repeats bloom in gaps without muddying the next line
+                    float duckEnv = 0.0f;
+                    float dAtt = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.010 * synthSr)));
+                    float dRel = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.160 * synthSr)));
+                    for (size_t i = len; i < bufLen; ++i) {
+                        float dryAbs = std::max(std::abs(srcCapL[s0 + i]), std::abs(srcCapR[s0 + i]));
+                        duckEnv = (dryAbs > duckEnv) ? (dAtt * duckEnv + (1.0f - dAtt) * dryAbs) : (dRel * duckEnv + (1.0f - dRel) * dryAbs);
+                        float duckGain = std::clamp(1.0f - duckEnv * 3.8f, 0.34f, 1.0f);
+                        dlyBufL[i] *= duckGain;
+                        dlyBufR[i] *= duckGain;
+                    }
 
                     std::vector<float> revL, revR;
                     renderDiffusedReverb(dlyBufL, dlyBufR, revL, revR, synthSr, 0.56f, reg.params.knob2);
@@ -5231,43 +5304,62 @@ private:
                 }
 
                 case kHighVox: {
-                    // DrawSwell Angel-inspired Wide Stereo Octave (+7..+12st) + Shimmer HF Exciter + Air Shelf + Lush Shimmer Verb
-                    double baseSemitones = 7.0 + reg.params.knob1 * 5.0;
+                    // Video-Accurate Angel HighVox: Musical In-Tune +3..+15st (+12st @75%) + Dual Detune + HF Air Exciter (>3.1kHz) + Smooth Shimmer Plate!
+                    double baseSemitones = evalHighVoxSemitones(reg.params.knob1);
                     double baseRatio = std::pow(2.0, baseSemitones / 12.0);
-                    double det = 0.006 * (0.4 + reg.params.knob2 * 0.8);
+                    float width = std::clamp(reg.params.knob2, 0.0f, 1.0f);
+                    float air = std::clamp(reg.params.knob3, 0.0f, 1.0f);
+                    float rev = std::clamp(reg.params.knob4, 0.0f, 1.0f);
+                    double det = 0.005 * (0.25 + width * 1.05);
 
                     std::vector<float> wL, wR;
-                    wsolaPitchShift(chInL.data(), total, s0, len, synthSr, baseRatio * (1.0 - det), wL, +0.90);
-                    wsolaPitchShift(chInR.data(), total, s0, len, synthSr, baseRatio * (1.0 + det), wR, +0.90);
+                    wsolaPitchShift(chInL.data(), total, s0, len, synthSr, baseRatio * (1.0 - det), wL, +0.65);
+                    wsolaPitchShift(chInR.data(), total, s0, len, synthSr, baseRatio * (1.0 + det), wR, +0.65);
 
-                    Biquad hpL, hpR, airL, airR;
+                    // Clean up mud & soften harsh 2.4kHz nasal spike before pure Air Sparkle
+                    Biquad hpL, hpR, nasalL, nasalR, airShelfL, airShelfR;
                     hpL.setHighPass(synthSr, 260.0); hpR.setHighPass(synthSr, 260.0);
-                    airL.setHighShelf(synthSr, 3600.0, reg.params.knob3 * 7.0);
-                    airR.setHighShelf(synthSr, 3600.0, reg.params.knob3 * 7.0);
+                    nasalL.setPeak(synthSr, 2350.0, -2.8, 1.15);
+                    nasalR.setPeak(synthSr, 2350.0, -2.8, 1.15);
+                    airShelfL.setHighShelf(synthSr, 5000.0, air * 6.2);
+                    airShelfR.setHighShelf(synthSr, 5000.0, air * 6.2);
                     hpL.processBlock(wL); hpR.processBlock(wR);
-                    airL.processBlock(wL); airR.processBlock(wR);
+                    nasalL.processBlock(wL); nasalR.processBlock(wR);
+                    airShelfL.processBlock(wL); airShelfR.processBlock(wR);
 
-                    // Subtle HF shimmer harmonic sparkle
-                    float shimAmt = reg.params.knob3 * 0.25f;
+                    // Pure High-Frequency Angel Air Exciter (>3.1kHz ONLY — zero harsh low/mid grit!)
+                    std::vector<float> airBandL = wL, airBandR = wR;
+                    Biquad excHpL, excHpR;
+                    excHpL.setHighPass(synthSr, 3100.0); excHpR.setHighPass(synthSr, 3100.0);
+                    excHpL.processBlock(airBandL); excHpR.processBlock(airBandR);
+                    float excDrive = 1.25f + air * 2.4f;
+                    float airMix = 0.08f + air * 0.34f;
                     for (size_t i = 0; i < len; ++i) {
-                        wL[i] = wL[i] + shimAmt * std::tanh(wL[i] * 2.0f);
-                        wR[i] = wR[i] + shimAmt * std::tanh(wR[i] * 2.0f);
+                        wL[i] = wL[i] + airMix * std::tanh(airBandL[i] * excDrive);
+                        wR[i] = wR[i] + airMix * std::tanh(airBandR[i] * excDrive);
                     }
 
-                    size_t haas = static_cast<size_t>(reg.params.knob2 * 0.014 * synthSr);
-                    size_t tailPad = std::min<size_t>(total - s0, len + static_cast<size_t>(1.1 * synthSr));
+                    // Symmetric Stereo Micro-Width + Silky Angel Reverb Veil
+                    size_t haasL = std::max<size_t>(1, static_cast<size_t>(0.0020 * synthSr));
+                    size_t haasR = static_cast<size_t>((0.0020 + width * 0.0110) * synthSr);
+                    size_t tailPad = std::min<size_t>(total - s0, len + static_cast<size_t>(1.15 * synthSr));
                     std::vector<float> outL(tailPad, 0.0f), outR(tailPad, 0.0f);
                     for (size_t i = 0; i < len; ++i) {
                         float env = cosineFadeEnv(i, len, edgeIn, edgeOut);
-                        outL[i] = wL[i] * env;
-                        if (i + haas < tailPad) outR[i + haas] = wR[i] * env;
+                        float mid = 0.5f * (wL[i] + wR[i]);
+                        float side = 0.5f * (wL[i] - wR[i]) * (0.4f + width * 1.4f);
+                        float sL = (mid + side) * env;
+                        float sR = (mid - side) * env;
+                        if (i + haasL < tailPad) outL[i + haasL] += sL;
+                        if (i + haasR < tailPad) outR[i + haasR] += sR;
                     }
                     std::vector<float> revL, revR;
-                    renderDiffusedReverb(outL, outR, revL, revR, synthSr, 0.52f, 0.80f);
-                    float spAmt = reg.params.knob4 * 0.62f;
+                    renderDiffusedReverb(outL, outR, revL, revR, synthSr, 0.58f, 0.85f);
+                    float spAmt = rev * 0.58f;
+                    float hiGain = rLevel * 0.86f;
                     for (size_t i = 0; i < tailPad; ++i) {
-                        dstLaneL[kHighVox][s0 + i] += (outL[i] + revL[i] * spAmt) * rLevel;
-                        dstLaneR[kHighVox][s0 + i] += (outR[i] + revR[i] * spAmt) * rLevel;
+                        dstLaneL[kHighVox][s0 + i] += std::tanh((outL[i] + revL[i] * spAmt) * 0.82f) * hiGain;
+                        dstLaneR[kHighVox][s0 + i] += std::tanh((outR[i] + revR[i] * spAmt) * 0.82f) * hiGain;
                     }
                     break;
                 }
@@ -6560,7 +6652,12 @@ private:
                            kSync, sSync, regions,
                            tmp.laneL, tmp.laneR, tmp.ovL, tmp.ovR, tmp.dryMuteGain);
         commitRenderOutputsLocked(tmp);
-        completedRenderGen.store(renderGen.load());
+        {
+            std::lock_guard<std::mutex> dlk(asyncDoneMtx);
+            uint64_t curG = renderGen.load();
+            if (curG > completedRenderGen.load()) completedRenderGen.store(curG);
+        }
+        asyncDoneCv.notify_all();
     }
 
     static bool writeStereoWav24(const std::string& path, const float* l, const float* r, size_t frames, uint32_t sr) {
