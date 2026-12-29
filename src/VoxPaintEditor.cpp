@@ -1657,7 +1657,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
 
         g.saveState();
         g.addTransform(xf);
-        juce::ColourGradient pGrad(colRGB(0xC5A3FF, 1.0f), 0.0f, 4.0f, colRGB(0xAC82FD, 1.0f), 0.0f, kLogoVecH - 4.0f, false);
+        juce::ColourGradient pGrad(colRGB(0xC7A5F9, 1.0f), 0.0f, 4.0f, colRGB(0xB38AE8, 1.0f), 0.0f, kLogoVecH - 4.0f, false);
         g.setGradientFill(pGrad);
         g.fillPath(logoPathPill);
         g.setColour(colF(0.032f, 0.020f, 0.068f, 1.0f));
