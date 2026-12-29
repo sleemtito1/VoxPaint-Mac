@@ -1000,12 +1000,78 @@ int main(int argc, char** argv) {
             eng2.stopAudition();
         }
 
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f DeepVox=%.3f/%.3f HighVox=%.3f ThrowDuck=%.3f->%.3f PhraseEnds=%d DeBreath=%.4f->%.4f/v%.3f->%.3f ClipPk=%.2f/%.2f\n",
+        // 7e. Multi-Select Batch Knob Edit + Humanized Doubler / Freeze / Slapback DSP checks
+        float dblLrDiff = 0.0f, frzRms = 0.0f, slapRms = 0.0f;
+        {
+            eng2.clearAll(true);
+            std::vector<float> hBuf(44100 * 3, 0.0f);
+            for (size_t i = 4410; i < 66150; ++i) {
+                double t = static_cast<double>(i) / 44100.0;
+                hBuf[i] = static_cast<float>(0.32 * (0.68 * std::sin(2.0 * kPi * 220.0 * t) + 0.30 * std::sin(2.0 * kPi * 440.0 * t)));
+            }
+            eng2.loadStereoBuffer(hBuf.data(), hBuf.data(), hBuf.size(), 44100.0);
+
+            int b1 = eng2.addRegion(kThrowVox, 0.20, 0.55);
+            int b2 = eng2.addRegion(kThrowVox, 0.85, 1.25);
+            int b3 = eng2.addRegion(kBackverb, 1.60, 2.20);
+            if (b1 < 0 || b2 < 0 || b3 < 0) return 128;
+            std::vector<int> selIds{ b1, b2, b3 };
+            eng2.batchSetRegionGain(selIds, 1.22f, false);
+            eng2.batchSetRegionMix(selIds, 0.62f, false);
+            PaintRegion r1, r2, r3;
+            if (!eng2.getRegionById(b1, r1) || !eng2.getRegionById(b2, r2) || !eng2.getRegionById(b3, r3)) return 129;
+            if (std::abs(r1.regionGain - 1.22f) > 1e-4f || std::abs(r2.regionGain - 1.22f) > 1e-4f || std::abs(r3.regionGain - 1.22f) > 1e-4f ||
+                std::abs(r1.regionMix - 0.62f) > 1e-4f  || std::abs(r2.regionMix - 0.62f) > 1e-4f  || std::abs(r3.regionMix - 0.62f) > 1e-4f)
+                return 130;
+
+            EffectParams lvlOnly = makeDefaultParams(kThrowVox);
+            lvlOnly.level = 0.55f;
+            eng2.batchUpdateMatchingRegionsParams(selIds, kThrowVox, lvlOnly, true);
+            if (!eng2.getRegionById(b1, r1) || !eng2.getRegionById(b3, r3) ||
+                std::abs(r1.params.level - 0.55f) > 1e-4f || std::abs(r3.params.level - 0.55f) > 1e-4f)
+                return 131;
+
+            EffectParams tvP = makeDefaultParams(kThrowVox);
+            float origBvK1 = r3.params.knob1;
+            tvP.knob1 = 0.91f;
+            eng2.batchUpdateMatchingRegionsParams(selIds, kThrowVox, tvP, false);
+            if (!eng2.getRegionById(b1, r1) || !eng2.getRegionById(b2, r2) || !eng2.getRegionById(b3, r3) ||
+                std::abs(r1.params.knob1 - 0.91f) > 1e-4f || std::abs(r2.params.knob1 - 0.91f) > 1e-4f ||
+                std::abs(r3.params.knob1 - origBvK1) > 1e-4f)
+                return 132;
+
+            eng2.clearAll(true);
+            int dblR = eng2.addRegion(kDoubler, 0.25, 1.35);
+            if (dblR < 0) return 133;
+            std::vector<float> dl, dr;
+            eng2.getStereoWetLanePeaks(kDoubler, 0.25, 1.35, 32, dl, dr);
+            for (size_t i = 0; i < dl.size() && i < dr.size(); ++i) dblLrDiff = std::max(dblLrDiff, std::abs(dl[i] - dr[i]));
+            if (dblLrDiff < 0.02f) return 134;
+
+            eng2.clearAll(true);
+            int frzR = eng2.addRegion(kFreeze, 0.25, 1.25);
+            if (frzR < 0) return 135;
+            eng2.getWetLanePeaks(kFreeze, 1.30, 2.25, 24, dl);
+            for (float v : dl) frzRms += v * v;
+            frzRms = std::sqrt(frzRms / std::max<size_t>(1, dl.size()));
+            if (frzRms < 0.08f) return 136;
+
+            eng2.clearAll(true);
+            int slpR = eng2.addRegion(kSlapback, 0.30, 1.15);
+            if (slpR < 0) return 137;
+            eng2.getWetLanePeaks(kSlapback, 0.40, 1.45, 24, dr);
+            for (float v : dr) slapRms += v * v;
+            slapRms = std::sqrt(slapRms / std::max<size_t>(1, dr.size()));
+            if (slapRms < 0.08f) return 138;
+        }
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f DeepVox=%.3f/%.3f HighVox=%.3f ThrowDuck=%.3f->%.3f PhraseEnds=%d DeBreath=%.4f->%.4f/v%.3f->%.3f ClipPk=%.2f/%.2f BatchHuman=OK(dbl%.2f/frz%.2f/slp%.2f)\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
                     tailActive, tailMuted, midRampPeak, postRampPeak,
                     maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size(),
                     qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum, dvMean, dvDiff, hvMean, sumQ, sumL,
-                    phraseEndsAdded, breathBeforeBr, breathAfterBr, vowelBeforeBr, vowelAfterBr, clipMaxHot, clipQuietTail);
+                    phraseEndsAdded, breathBeforeBr, breathAfterBr, vowelBeforeBr, vowelAfterBr, clipMaxHot, clipQuietTail,
+                    dblLrDiff, frzRms, slapRms);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check

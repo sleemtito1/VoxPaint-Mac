@@ -2519,7 +2519,7 @@ void VoxPaintEditor::paint(juce::Graphics& g) {
             drawTextFit(g, "Up to 3 minutes", { rcStage.left, rcStage.bottom - 34.0f, rcStage.right, rcStage.bottom - 12.0f },
                         11.5f, false, colF(0.95f, 0.65f, 0.72f, 0.92f));
         } else if (multiSelectedIds.size() > 1) {
-            drawTextFit(g, juce::String(static_cast<int>(multiSelectedIds.size())) + juce::String(juce::CharPointer_UTF8(" regions selected  \xe2\x80\xa2  M Mute  \xe2\x80\xa2  K Lock  \xe2\x80\xa2  Ctrl+V Paste  \xe2\x80\xa2  Del")),
+            drawTextFit(g, juce::String(static_cast<int>(multiSelectedIds.size())) + juce::String(juce::CharPointer_UTF8(" regions selected  \xe2\x80\xa2  Batch Knobs  \xe2\x80\xa2  M Mute  \xe2\x80\xa2  K Lock  \xe2\x80\xa2  Del")),
                         { rcStage.left, rcStage.bottom - 34.0f, rcStage.right, rcStage.bottom - 12.0f },
                         10.5f, true, colRGB(0x36F9D8, 0.94f));
         } else if (selRegId >= 0) {
@@ -3185,7 +3185,13 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
     }
     if (openPopup == PopupKind::MorePresets) {
         if (idx <= 3) {
-            engine->updateRegionParams(selId, eff, makePresetFlavor(eff, idx));
+            EffectParams np = makePresetFlavor(eff, idx);
+            if (multiSelectedIds.size() > 1) {
+                engine->pushUndoSnapshot();
+                engine->batchUpdateMatchingRegionsParams(multiSelectedIds, eff, np, false);
+            } else {
+                engine->updateRegionParams(selId, eff, np);
+            }
         } else if (idx == 4) {
             engine->applyEffectToAllWords(eff);
         } else if (idx == 5) {
@@ -3296,7 +3302,8 @@ void VoxPaintEditor::applyPopupSelection(int idx) {
     if (openPopup == PopupKind::DropA) p.dropA = idx;
     else if (openPopup == PopupKind::DropB) p.dropB = idx;
     if (selId >= 0) engine->pushUndoSnapshot();
-    engine->updateRegionParams(selId, eff, p);
+    if (multiSelectedIds.size() > 1) engine->batchUpdateMatchingRegionsParams(multiSelectedIds, eff, p, false);
+    else engine->updateRegionParams(selId, eff, p);
     openPopup = PopupKind::None;
     popupItems.clear();
 }
@@ -3473,18 +3480,22 @@ void VoxPaintEditor::resetInspectorKnobSlot(int slotId) {
     if (!engine) return;
     int selRegId = engine->getSelectedRegionId();
     int eff = effectiveInspectorEffect();
+    bool batch = (multiSelectedIds.size() > 1);
     if (slotId == 5 && selRegId >= 0) {
         engine->pushUndoSnapshot();
-        engine->setRegionGain(selRegId, 1.0f, true);
+        if (batch) engine->batchSetRegionGain(multiSelectedIds, 1.0f, true);
+        else engine->setRegionGain(selRegId, 1.0f, true);
     } else if (slotId == 6 && selRegId >= 0) {
         engine->pushUndoSnapshot();
-        engine->setRegionMix(selRegId, 1.0f, true);
+        if (batch) engine->batchSetRegionMix(multiSelectedIds, 1.0f, true);
+        else engine->setRegionMix(selRegId, 1.0f, true);
     } else if (eff >= 0 && slotId >= 0 && slotId <= 4) {
         EffectParams cur = engine->getActiveParams(selRegId, eff);
         EffectParams def = makeDefaultParams(eff);
         setKnobValue(cur, slotId, getKnobValue(def, slotId));
         if (selRegId >= 0) engine->pushUndoSnapshot();
-        engine->updateRegionParams(selRegId, eff, cur);
+        if (batch && selRegId >= 0) engine->batchUpdateMatchingRegionsParams(multiSelectedIds, eff, cur, slotId == 4);
+        else engine->updateRegionParams(selRegId, eff, cur);
     }
 }
 
@@ -4295,14 +4306,18 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
         float nv = std::clamp(knobStartVal + (knobStartY - mouseY) / 105.0f, 0.0f, 1.0f);
         int selRegId = engine->getSelectedRegionId();
         int eff = effectiveInspectorEffect();
+        bool batch = (multiSelectedIds.size() > 1);
         if (activeKnobSlot == 5 && selRegId >= 0) {
-            engine->setRegionGain(selRegId, nv * 1.5f, true, true);
+            if (batch) engine->batchSetRegionGain(multiSelectedIds, nv * 1.5f, true, true);
+            else engine->setRegionGain(selRegId, nv * 1.5f, true, true);
         } else if (activeKnobSlot == 6 && selRegId >= 0) {
-            engine->setRegionMix(selRegId, nv, true, true);
+            if (batch) engine->batchSetRegionMix(multiSelectedIds, nv, true, true);
+            else engine->setRegionMix(selRegId, nv, true, true);
         } else if (eff >= 0) {
             auto p = engine->getActiveParams(selRegId, eff);
             setKnobValue(p, activeKnobSlot, nv);
-            engine->updateRegionParams(selRegId, eff, p, true);
+            if (batch && selRegId >= 0) engine->batchUpdateMatchingRegionsParams(multiSelectedIds, eff, p, activeKnobSlot == 4, true);
+            else engine->updateRegionParams(selRegId, eff, p, true);
         }
     } else if (dragMode == DragMode::TapeCurveDrag && dragTapeHandle >= 0) {
         int selRegId = engine->getSelectedRegionId();
@@ -4319,7 +4334,11 @@ void VoxPaintEditor::mouseDrag(const juce::MouseEvent& e) {
                 float spd = std::clamp(1.0f - (mouseY - py0) / ph, 0.0f, 0.42f);
                 p.knob4 = std::clamp(spd / 0.42f, 0.0f, 1.0f);
             }
-            engine->updateRegionParams(selRegId, kTapeStop, p, true);
+            if (multiSelectedIds.size() > 1 && selRegId >= 0) {
+                engine->batchUpdateMatchingRegionsParams(multiSelectedIds, kTapeStop, p, false, true);
+            } else {
+                engine->updateRegionParams(selRegId, kTapeStop, p, true);
+            }
         }
     } else if (dragMode == DragMode::MoveRegion && dragRegionId >= 0) {
         if (std::abs(mouseX - downMouseX) > 3.0f) {

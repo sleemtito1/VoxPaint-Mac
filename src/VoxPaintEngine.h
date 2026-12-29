@@ -2329,6 +2329,57 @@ public:
         }
     }
 
+    void batchSetRegionGain(const std::vector<int>& ids, float gain, bool reRender = true, bool async = false) {
+        if (ids.empty()) return;
+        WinLockGuard lock(dataMutex);
+        float g = std::clamp(gain, 0.0f, 1.5f);
+        bool touched = false;
+        for (auto& r : regions) {
+            if (std::find(ids.begin(), ids.end(), r.id) != ids.end()) {
+                r.regionGain = g;
+                touched = true;
+            }
+        }
+        if (touched && reRender) { if (async) requestAsyncRender(); else renderAllLanesLocked(); }
+    }
+
+    void batchSetRegionMix(const std::vector<int>& ids, float mix01, bool reRender = true, bool async = false) {
+        if (ids.empty()) return;
+        WinLockGuard lock(dataMutex);
+        float m = std::clamp(mix01, 0.0f, 1.0f);
+        bool touched = false;
+        for (auto& r : regions) {
+            if (std::find(ids.begin(), ids.end(), r.id) != ids.end()) {
+                r.regionMix = m;
+                touched = true;
+            }
+        }
+        if (touched && reRender) { if (async) requestAsyncRender(); else renderAllLanesLocked(); }
+    }
+
+    void batchUpdateMatchingRegionsParams(const std::vector<int>& ids, int effectId, const EffectParams& p,
+                                          bool levelOnly = false, bool async = false) {
+        if (ids.empty()) return;
+        WinLockGuard lock(dataMutex);
+        if (effectId >= 0 && effectId < kNumEffects) {
+            defaultParams[effectId] = p;
+            liveDefaultParams[effectId] = p;
+        }
+        bool touched = false;
+        float clampedLvl = std::clamp(p.level, 0.0f, 1.5f);
+        for (auto& r : regions) {
+            if (std::find(ids.begin(), ids.end(), r.id) == ids.end()) continue;
+            if (levelOnly) {
+                r.params.level = clampedLvl;
+                touched = true;
+            } else if (r.effectId == effectId) {
+                r.params = p;
+                touched = true;
+            }
+        }
+        if (touched) { if (async) requestAsyncRender(); else renderAllLanesLocked(); }
+    }
+
     bool setRegionParallelBypass(int regionId, bool forceParallel, bool reRender = true) {
         WinLockGuard lock(dataMutex);
         for (auto& r : regions) {
@@ -5714,7 +5765,7 @@ private:
                 }
 
                 case kDoubler: {
-                    // Wide Stereo Double: dual +/- detuned WSOLA + organic Haas & studio plate!
+                    // Organic Dual-Take Vocal Doubler: +/- detuned WSOLA + asymmetric L/R humanize pitch/timing drift + boxy notch + studio plate!
                     double cents = 5.0 + reg.params.knob2 * 14.0;
                     double rL = std::pow(2.0, -cents / 1200.0);
                     double rR = std::pow(2.0, +cents / 1200.0);
@@ -5722,21 +5773,32 @@ private:
                     wsolaPitchShift(chInL.data(), total, s0, len, synthSr, rL, wL);
                     wsolaPitchShift(chInR.data(), total, s0, len, synthSr, rR, wR);
 
-                    Biquad hpL, hpR, lpL, lpR;
+                    Biquad hpL, hpR, boxL, boxR, lpL, lpR;
                     double fc = 1400.0 + reg.params.knob3 * 12000.0;
-                    hpL.setHighPass(synthSr, 160.0); hpR.setHighPass(synthSr, 160.0);
-                    lpL.setLowPass(synthSr, fc);     lpR.setLowPass(synthSr, fc);
+                    hpL.setHighPass(synthSr, 170.0);  hpR.setHighPass(synthSr, 170.0);
+                    boxL.setPeak(synthSr, 420.0, -1.8, 0.85); boxR = boxL;
+                    lpL.setLowPass(synthSr, fc);      lpR.setLowPass(synthSr, fc);
                     hpL.processBlock(wL); hpR.processBlock(wR);
+                    boxL.processBlock(wL); boxR.processBlock(wR);
                     lpL.processBlock(wL); lpR.processBlock(wR);
 
-                    size_t offL = static_cast<size_t>((0.008 + reg.params.knob1 * 0.012) * synthSr);
-                    size_t offR = static_cast<size_t>((0.016 + reg.params.knob1 * 0.018) * synthSr);
-                    size_t tailPad = std::min<size_t>(total - s0, len + offR + static_cast<size_t>(0.9 * synthSr));
+                    double widthFactor = 0.35 + reg.params.knob1 * 0.65;
+                    double baseOffL = (0.008 + reg.params.knob1 * 0.011) * synthSr;
+                    double baseOffR = (0.015 + reg.params.knob1 * 0.017) * synthSr;
+                    double maxModSmp = 0.0030 * synthSr * widthFactor;
+                    size_t tailPad = std::min<size_t>(total - s0, len + static_cast<size_t>(0.042 * synthSr) + static_cast<size_t>(0.9 * synthSr));
                     std::vector<float> outL(tailPad, 0.0f), outR(tailPad, 0.0f);
                     for (size_t i = 0; i < len; ++i) {
+                        double t = static_cast<double>(i) / synthSr;
+                        double dOffL = baseOffL + maxModSmp * std::sin(2.0 * kPi * 0.43 * t);
+                        double dOffR = baseOffR + maxModSmp * std::cos(2.0 * kPi * 0.61 * t + 0.8);
+                        float sL = cubicHermite(wL.data(), len, static_cast<double>(i) - (dOffL - baseOffL));
+                        float sR = cubicHermite(wR.data(), len, static_cast<double>(i) - (dOffR - baseOffR));
                         float env = cosineFadeEnv(i, len, edgeIn, edgeOut);
-                        if (i + offL < tailPad) outL[i + offL] = wL[i] * env;
-                        if (i + offR < tailPad) outR[i + offR] = wR[i] * env;
+                        size_t iL = i + static_cast<size_t>(baseOffL);
+                        size_t iR = i + static_cast<size_t>(baseOffR);
+                        if (iL < tailPad) outL[iL] += sL * env;
+                        if (iR < tailPad) outR[iR] += sR * env;
                     }
                     std::vector<float> revL, revR;
                     renderDiffusedReverb(outL, outR, revL, revR, synthSr, 0.44f, 0.68f);
@@ -5922,8 +5984,8 @@ private:
                 }
 
                 case kFreeze: {
-                    // DrawSwell FreezeEffect: Smooth De-Clicked Granular Sustain Cloud + Shimmer Octave Reverb (+2.4s)!
-                    size_t grainSz = std::max<size_t>(512, static_cast<size_t>((0.065 + reg.params.knob1 * 0.14) * synthSr));
+                    // Celestial Glass Freeze Pad: 6x Dense Hann OLA + incommensurate L/R walk + click-free ping-pong Shimmer!
+                    size_t grainSz = std::max<size_t>(512, static_cast<size_t>((0.068 + reg.params.knob1 * 0.145) * synthSr));
                     size_t maxSafeGrain = (total > 256) ? (total / 4) : 64;
                     grainSz = std::min(grainSz, maxSafeGrain);
                     size_t core = findLoudVocalCore(s0, s1, std::min(len, grainSz));
@@ -5935,13 +5997,13 @@ private:
                     std::vector<float> hann(grainSz);
                     for (size_t k = 0; k < grainSz; ++k) hann[k] = 0.5f * (1.0f - static_cast<float>(std::cos(2.0 * kPi * k / grainSz)));
 
-                    size_t hop = std::max<size_t>(64, grainSz / 4);
+                    size_t hop = std::max<size_t>(48, grainSz / 6);
                     double driftCents = 4.0 + reg.params.knob2 * 20.0;
                     double ratioL = std::pow(2.0, -driftCents / 1200.0);
                     double ratioR = std::pow(2.0, +driftCents / 1200.0);
-                    double jitterMax = static_cast<double>(std::min<size_t>(grainSz / 3, static_cast<size_t>(0.025 * synthSr)));
-                    size_t grainIdx = 0;
-                    for (size_t outP = 0; outP < tailPad; outP += hop, ++grainIdx) {
+                    double jitterMax = static_cast<double>(std::min<size_t>(grainSz / 2, static_cast<size_t>(0.032 * synthSr)));
+                    for (size_t outP = 0; outP < tailPad; outP += hop) {
+                        double tOut = static_cast<double>(outP) / synthSr;
                         double envFade = 1.0;
                         if (outP > len) {
                             envFade = std::max(0.0, 1.0 - static_cast<double>(outP - len) / std::max<size_t>(1, tailPad - len));
@@ -5949,11 +6011,13 @@ private:
                         } else if (outP < len / 8) {
                             envFade = static_cast<double>(outP) / std::max<size_t>(1, len / 8);
                         }
-                        double jitter = 0.5 * (1.0 + std::sin(grainIdx * 1.37)) * jitterMax;
-                        double baseStart = static_cast<double>(core) + jitter;
+                        double walkL = 0.5 * (1.0 + std::sin(2.0 * kPi * 0.31 * tOut)) * jitterMax;
+                        double walkR = 0.5 * (1.0 + std::sin(2.0 * kPi * 0.47 * tOut + 1.1)) * jitterMax;
+                        double startL = static_cast<double>(core) + walkL;
+                        double startR = static_cast<double>(core) + walkR;
                         for (size_t k = 0; k < grainSz && outP + k < tailPad; ++k) {
-                            float lS = cubicHermite(chInL.data(), total, baseStart + static_cast<double>(k) * ratioL);
-                            float rS = cubicHermite(chInR.data(), total, baseStart + static_cast<double>(k) * ratioR);
+                            float lS = cubicHermite(chInL.data(), total, startL + static_cast<double>(k) * ratioL);
+                            float rS = cubicHermite(chInR.data(), total, startR + static_cast<double>(k) * ratioR);
                             float w = hann[k] * static_cast<float>(envFade);
                             cloudL[outP + k] += lS * w;
                             cloudR[outP + k] += rS * w;
@@ -5965,7 +6029,7 @@ private:
                         cloudR[i] = (cloudR[i] / norm[i]) * 0.92f;
                     }
 
-                    // Shimmer octave layer derived from frozen pad
+                    // Click-free triangle-folded Shimmer octave layer derived from frozen pad
                     std::vector<float> revInL = cloudL, revInR = cloudR;
                     if (reg.params.knob3 > 0.08f) {
                         std::vector<float> shimL, shimR;
@@ -5974,8 +6038,10 @@ private:
                             wsolaPitchShift(chInL.data(), total, core, shLen, synthSr, 2.0, shimL);
                             wsolaPitchShift(chInR.data(), total, core, shLen, synthSr, 2.0, shimR);
                             float shMix = reg.params.knob3 * 0.42f;
+                            size_t spanWrap = std::max<size_t>(2, shLen * 2 - 2);
                             for (size_t i = 0; i < tailPad; ++i) {
-                                size_t si = i % shLen;
+                                size_t m = i % spanWrap;
+                                size_t si = (m < shLen) ? m : (spanWrap - m);
                                 float fadeS = (i > len) ? std::max(0.0f, 1.0f - float(i - len) / std::max<size_t>(1, tailPad - len)) : 1.0f;
                                 revInL[i] += shimL[si] * shMix * fadeS;
                                 revInR[i] += shimR[si] * shMix * fadeS;
@@ -5984,7 +6050,7 @@ private:
                     }
 
                     std::vector<float> revL, revR;
-                    renderDiffusedReverb(revInL, revInR, revL, revR, synthSr, 0.78f, 0.70f + reg.params.knob4 * 0.25f);
+                    renderDiffusedReverb(revInL, revInR, revL, revR, synthSr, 0.80f, 0.72f + reg.params.knob4 * 0.24f);
                     Biquad airL, airR;
                     airL.setHighShelf(synthSr, 3500.0, reg.params.knob4 * 6.5);
                     airR.setHighShelf(synthSr, 3500.0, reg.params.knob4 * 6.5);
@@ -6454,25 +6520,42 @@ private:
                 }
 
                 case kSlapback: {
-                    // Tight Vintage Stereo Slapback Echo (60-155ms + Tape Bandpass + Optional bounce reflection)
+                    // Analog Reel Tape Slapback Echo: fractional wow/flutter drift + warm tape saturation + darker progressive 2nd bounce!
                     double dlySec = kSlapTimes[std::clamp(reg.params.dropA, 0, 3)].beatsOrMult;
                     size_t tapL = std::max<size_t>(256, static_cast<size_t>(dlySec * synthSr));
                     size_t widthOff = static_cast<size_t>(reg.params.knob1 * 0.022 * synthSr);
                     size_t tapR = tapL + widthOff;
                     size_t tap2 = tapL * 2 + widthOff / 2;
                     size_t tailPad = std::min<size_t>(total - s0, len + tap2 + static_cast<size_t>(0.55 * synthSr));
-                    std::vector<float> sbL(tailPad, 0.0f), sbR(tailPad, 0.0f);
-                    float rep2 = reg.params.knob3 * 0.42f;
+                    std::vector<float> wetSrcL(len, 0.0f), wetSrcR(len, 0.0f);
                     for (size_t i = 0; i < len; ++i) {
                         float env = cosineFadeEnv(i, len, edgeIn, edgeOut);
-                        float xL = chInL[s0 + i] * env;
-                        float xR = chInR[s0 + i] * env;
+                        float rawL = chInL[s0 + i] * env;
+                        float rawR = chInR[s0 + i] * env;
+                        wetSrcL[i] = std::tanh((rawL + 0.08f * rawL * rawL) * 1.35f) / 1.15f;
+                        wetSrcR[i] = std::tanh((rawR + 0.08f * rawR * rawR) * 1.35f) / 1.15f;
+                    }
+                    std::vector<float> sbL(tailPad, 0.0f), sbR(tailPad, 0.0f), sb2L(tailPad, 0.0f), sb2R(tailPad, 0.0f);
+                    double wowAmpSmp = 0.00095 * synthSr;
+                    float rep2 = reg.params.knob3 * 0.42f;
+                    for (size_t i = 0; i < len; ++i) {
+                        double t = static_cast<double>(i) / synthSr;
+                        double driftL = wowAmpSmp * std::sin(2.0 * kPi * 0.68 * t);
+                        double driftR = wowAmpSmp * std::cos(2.0 * kPi * 1.13 * t);
+                        float xL = cubicHermite(wetSrcL.data(), len, static_cast<double>(i) - driftL);
+                        float xR = cubicHermite(wetSrcR.data(), len, static_cast<double>(i) - driftR);
                         if (i + tapL < tailPad) sbL[i + tapL] += xL * 0.92f + xR * 0.22f;
                         if (i + tapR < tailPad) sbR[i + tapR] += xR * 0.92f + xL * 0.22f;
                         if (rep2 > 0.03f && i + tap2 < tailPad) {
-                            sbL[i + tap2] += xR * rep2;
-                            sbR[i + tap2] += xL * rep2;
+                            sb2L[i + tap2] += xR * rep2;
+                            sb2R[i + tap2] += xL * rep2;
                         }
+                    }
+                    if (rep2 > 0.03f) {
+                        Biquad b2L, b2R;
+                        b2L.setLowPass(synthSr, 2900.0); b2R.setLowPass(synthSr, 2900.0);
+                        b2L.processBlock(sb2L); b2R.processBlock(sb2R);
+                        for (size_t i = 0; i < tailPad; ++i) { sbL[i] += sb2L[i]; sbR[i] += sb2R[i]; }
                     }
                     Biquad hpL, hpR, lpL, lpR;
                     double lpfFc = 1400.0 + reg.params.knob2 * reg.params.knob2 * 7200.0;
