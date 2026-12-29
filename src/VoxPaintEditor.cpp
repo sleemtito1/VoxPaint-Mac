@@ -1042,7 +1042,7 @@ void VoxPaintEditor::drawKnobValuePill(juce::Graphics& g, const InspectorSlot& s
     } else if (eff == kFormant && slot.slotId == 0) {
         std::snprintf(vBuf, sizeof(vBuf), "%+.1f st", (v - 0.5f) * 24.0f);
     } else if (eff == kDeepVox && slot.slotId == 0) {
-        std::snprintf(vBuf, sizeof(vBuf), "%.1f st", -4.0f - v * 8.0f);
+        std::snprintf(vBuf, sizeof(vBuf), "%.0f st", std::round(-3.0 - static_cast<double>(v) * 12.0));
     } else if (eff == kHighVox && slot.slotId == 0) {
         std::snprintf(vBuf, sizeof(vBuf), "+%.1f st", 7.0f + v * 5.0f);
     } else {
@@ -1414,15 +1414,21 @@ void VoxPaintEditor::drawPaintedMotionFX(juce::Graphics& g, const PaintRegion& r
                 g.setColour(cSpec); g.fillEllipse(px - r * 0.4f, midY + bounce - r * 0.4f, r * 0.8f, r * 0.8f);
             }
             break;
-        case kDeepVox:
+        case kDeepVox: {
+            float chestPulse = 0.70f + 0.30f * std::sin(t * 2.8f);
+            g.setColour(colRGB(col, 0.14f * chestPulse));
+            g.fillRoundedRectangle(x0 + 2.0f, midY - maxAmp * 0.06f, std::max(4.0f, span - 4.0f), maxAmp * 0.88f, 6.0f);
             for (int k = 0; k < 3; ++k) {
-                float u = std::fmod(t * 0.65f + k * 0.33f, 1.0f);
-                float px = x0 + (0.25f + 0.25f * k) * span;
-                float r = 4.0f + u * maxAmp * 0.36f;
-                g.setColour(cSoft); g.drawEllipse(px - r * 1.4f, midY + maxAmp * 0.22f - r * 0.72f, r * 2.8f, r * 1.44f, 2.0f);
-                g.setColour(cOrb);  g.fillEllipse(px - 2.2f, midY + maxAmp * 0.22f - 2.2f, 4.4f, 4.4f);
+                float u = std::fmod(t * 0.58f + k * 0.33f, 1.0f);
+                float px = x0 + (0.24f + 0.26f * k) * span;
+                float r = 5.0f + u * maxAmp * 0.44f;
+                g.setColour(colRGB(col, (1.0f - u * 0.55f) * 0.34f));
+                g.drawEllipse(px - r * 1.45f, midY + maxAmp * 0.24f - r * 0.72f, r * 2.90f, r * 1.44f, 2.2f);
+                g.setColour(cOrb);
+                g.fillEllipse(px - 2.6f, midY + maxAmp * 0.24f - 2.6f, 5.2f, 5.2f);
             }
             break;
+        }
         case kHighVox:
             for (int k = 0; k < 4; ++k) {
                 float u = std::fmod(t * 0.85f + k * 0.25f, 1.0f);

@@ -545,7 +545,7 @@ inline EffectParams makeDefaultParams(int effectId) {
             p.knob1 = 0.52f; p.knob2 = 0.64f; p.knob3 = 0.72f; p.knob4 = 0.38f; p.level = 0.82f;
             break;
         case kDeepVox:
-            p.knob1 = 0.72f; p.knob2 = 0.58f; p.knob3 = 0.36f; p.knob4 = 0.28f; p.level = 0.86f;
+            p.knob1 = 0.75f; p.knob2 = 0.50f; p.knob3 = 0.24f; p.knob4 = 0.16f; p.level = 0.78f;
             break;
         case kHighVox:
             p.knob1 = 0.76f; p.knob2 = 0.65f; p.knob3 = 0.62f; p.knob4 = 0.30f; p.level = 0.80f;
@@ -1540,7 +1540,7 @@ public:
                     wetL = dL * 0.72f + vL * p.knob3 * 0.55f;
                     wetR = dR * 0.72f + vR * p.knob3 * 0.55f;
                 } else if (eff == kDeepVox || eff == kHighVox || eff == kSubDrop || eff == kDoubler || eff == kPrism || eff == kHarmony || eff == kRise) {
-                    double semi = (eff == kDeepVox) ? -12.0 : ((eff == kHighVox) ? 12.0 : ((eff == kSubDrop) ? -12.0 : ((eff == kHarmony || eff == kPrism) ? 7.0 : 0.15)));
+                    double semi = (eff == kDeepVox) ? std::round(-3.0 - p.knob1 * 12.0) : ((eff == kHighVox) ? 12.0 : ((eff == kSubDrop) ? -12.0 : ((eff == kHarmony || eff == kPrism) ? 7.0 : 0.15)));
                     if (eff == kRise) {
                         liveState.ph1 = std::fmod(liveState.ph1 + (1.0 / (beatSec * 2.0 * sampleRate)), 1.0);
                         semi = 1.0 + liveState.ph1 * 11.0;
@@ -1561,6 +1561,11 @@ public:
                         size_t d2 = static_cast<size_t>(0.023 * sampleRate);
                         wetL = liveState.dlyL[(liveState.dlyW + kLiveDlyMask + 1u - d1) & kLiveDlyMask] * 0.78f + gL * 0.35f;
                         wetR = liveState.dlyR[(liveState.dlyW + kLiveDlyMask + 1u - d2) & kLiveDlyMask] * 0.78f + gR * 0.35f;
+                    } else if (eff == kDeepVox) {
+                        float monoG = 0.5f * (gL + gR);
+                        float satG = std::tanh(monoG * (1.25f + p.knob3 * 2.0f));
+                        wetL = satG * 1.05f;
+                        wetR = satG * 1.05f;
                     } else {
                         wetL = gL * (0.85f + p.knob1 * 0.35f);
                         wetR = gR * (0.85f + p.knob1 * 0.35f);
@@ -4168,10 +4173,11 @@ private:
         if (len < 64 || total < 64 || pitchRatio <= 0.1) return;
 
         size_t stretchLen = std::max<size_t>(256, static_cast<size_t>(std::round(static_cast<double>(len) * pitchRatio)));
-        size_t win = std::max<size_t>(256, static_cast<size_t>(0.026 * sr));
+        bool deepShift = (pitchRatio < 0.82);
+        size_t win = std::max<size_t>(256, static_cast<size_t>((deepShift ? 0.036 : 0.026) * sr));
         win = (win / 4) * 4;
         size_t synHop = win / 4;
-        size_t tol = std::max<size_t>(64, static_cast<size_t>(0.010 * sr));
+        size_t tol = std::max<size_t>(64, static_cast<size_t>((deepShift ? 0.012 : 0.010) * sr));
         double anaStep = static_cast<double>(synHop) / pitchRatio;
 
         std::vector<float> hann(win);
@@ -4190,7 +4196,7 @@ private:
 
             if (outPos > 0) {
                 int64_t targetContinue = bestPrevStart + static_cast<int64_t>(synHop);
-                size_t cmpLen = std::min<size_t>(win / 2, 256);
+                size_t cmpLen = std::clamp(win / 2, static_cast<size_t>(256), static_cast<size_t>((deepShift ? 0.015 : 0.008) * sr));
                 double eA = 1e-7;
                 for (size_t j = 0; j < cmpLen; j += 2) {
                     float a = (targetContinue + static_cast<int64_t>(j) < static_cast<int64_t>(total) && targetContinue >= 0)
@@ -4211,7 +4217,8 @@ private:
                 };
                 double bestCorr = -1e9;
                 int64_t coarseBest = nomStart;
-                for (int64_t cand = nomStart - static_cast<int64_t>(tol); cand <= nomStart + static_cast<int64_t>(tol); cand += 4) {
+                int64_t coarseStep = deepShift ? 2 : 4;
+                for (int64_t cand = nomStart - static_cast<int64_t>(tol); cand <= nomStart + static_cast<int64_t>(tol); cand += coarseStep) {
                     double c = scoreCand(cand, 2);
                     if (c > bestCorr) { bestCorr = c; coarseBest = cand; }
                 }
@@ -5125,43 +5132,100 @@ private:
                 }
 
                 case kDeepVox: {
-                    // DrawSwell Demon-inspired Pitch-Down (-4..-12st) + Formant Chest Tilt + Asymmetric Tube Grit + Dark Space
-                    double semitones = -4.0 - reg.params.knob1 * 8.0;
+                    // Video-Accurate DeepVox: Musical In-Tune Sub-Octave (-3..-15st, -12st @75%) + Pure Sub-Chest Core + Formant Throat + Mid Tube Grit + Opto Glue + Tight Dark Room
+                    double semitones = std::round(-3.0 - static_cast<double>(reg.params.knob1) * 12.0);
                     double ratio = std::pow(2.0, semitones / 12.0);
                     std::vector<float> monoIn(total);
                     for (size_t i = 0; i < total; ++i) monoIn[i] = 0.5f * (chInL[i] + chInR[i]);
 
                     std::vector<float> pitchMono;
-                    wsolaPitchShift(monoIn.data(), total, s0, len, synthSr, ratio, pitchMono, -0.85);
+                    wsolaPitchShift(monoIn.data(), total, s0, len, synthSr, ratio, pitchMono, 0.0);
 
-                    Biquad throat, tilt, lp;
-                    throat.setPeak(synthSr, 185.0, reg.params.knob2 * 6.0, 1.0);
-                    tilt.setPeak(synthSr, 2600.0, -reg.params.knob2 * 4.5, 0.85);
-                    lp.setLowPass(synthSr, 5600.0 - reg.params.knob2 * 2400.0);
-                    throat.processBlock(pitchMono);
-                    tilt.processBlock(pitchMono);
-                    lp.processBlock(pitchMono);
+                    // 1) Pure Sub-Chest Fundamental Anchor (42..180Hz) kept free of harsh saturation mud
+                    std::vector<float> subCore = pitchMono;
+                    Biquad subHp, subLp;
+                    subHp.setHighPass(synthSr, 42.0);
+                    subLp.setLowPass(synthSr, 180.0);
+                    subHp.processBlock(subCore);
+                    subLp.processBlock(subCore);
+                    for (float& s : subCore) s = std::tanh(s * 1.45f) * 0.92f;
 
-                    float drive = 1.0f + reg.params.knob3 * 3.0f;
+                    // 2) Formant Throat Cavity + Velvety Dark Contour
+                    double throat = std::clamp(static_cast<double>(reg.params.knob2), 0.0, 1.0);
+                    double chestFc  = 225.0 - throat * 105.0; // 225Hz -> 120Hz deep chest resonance
+                    double hollowFc = 1480.0 - throat * 460.0;
+                    double darkLpFc = 5400.0 - throat * 3400.0; // 5400Hz -> 2000Hz dark velvet
+                    Biquad cleanHp, subShelf, chestPeak, hollowCut, velvetLp1, velvetLp2;
+                    cleanHp.setHighPass(synthSr, 42.0);
+                    subShelf.setLowShelf(synthSr, 92.0, 0.8 + throat * 2.6);
+                    chestPeak.setPeak(synthSr, chestFc, 1.5 + throat * 3.8, 0.85);
+                    hollowCut.setPeak(synthSr, hollowFc, -1.2 - throat * 3.4, 0.85);
+                    velvetLp1.setLowPass(synthSr, darkLpFc);
+                    velvetLp2.setLowPass(synthSr, darkLpFc + 650.0);
+                    cleanHp.processBlock(pitchMono);
+                    subShelf.processBlock(pitchMono);
+                    chestPeak.processBlock(pitchMono);
+                    hollowCut.processBlock(pitchMono);
+                    velvetLp1.processBlock(pitchMono);
+                    if (throat > 0.30) velvetLp2.processBlock(pitchMono);
+
+                    // 3) Mid-Band Focused Asymmetric Tube Grit (preserves pure bottom weight)
+                    float grit = std::clamp(reg.params.knob3, 0.0f, 1.0f);
+                    std::vector<float> tubeBand = pitchMono;
+                    Biquad gritHp, gritLp;
+                    gritHp.setHighPass(synthSr, 145.0);
+                    gritLp.setLowPass(synthSr, 4200.0);
+                    gritHp.processBlock(tubeBand);
+                    gritLp.processBlock(tubeBand);
+                    float drive = 1.15f + grit * 3.2f;
                     float invTanh = 1.0f / std::tanh(drive);
-                    for (float& x : pitchMono) {
-                        float asym = x + 0.08f * reg.params.knob3 * x * x;
-                        x = std::tanh(asym * drive) * invTanh * 1.18f;
+                    for (float& g : tubeBand) {
+                        float asym = g + 0.14f * grit * g * g;
+                        g = std::tanh(asym * drive) * invTanh;
+                    }
+                    float subBlend = 0.22f + 0.28f * static_cast<float>(throat);
+                    float gritMix = 0.14f + 0.48f * grit;
+
+                    // 4) Combine + Smooth Opto Vocal Pocket Glue Compression (headroom-safe)
+                    float rmsEnv = 0.0f;
+                    float attC = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.012 * synthSr)));
+                    float relC = std::exp(-1.0f / static_cast<float>(std::max(1.0, 0.095 * synthSr)));
+                    for (size_t i = 0; i < len; ++i) {
+                        float base = pitchMono[i] * (0.86f - 0.28f * grit) + tubeBand[i] * gritMix + subCore[i] * subBlend;
+                        float ax = std::abs(base);
+                        rmsEnv = (ax > rmsEnv) ? (attC * rmsEnv + (1.0f - attC) * ax) : (relC * rmsEnv + (1.0f - relC) * ax);
+                        float glueG = std::clamp(1.02f / (0.68f + rmsEnv * 2.15f), 0.42f, 1.32f);
+                        pitchMono[i] = std::tanh(base * glueG * 0.90f) * 0.88f;
                     }
 
-                    size_t tailPad = std::min<size_t>(total - s0, len + static_cast<size_t>(1.0 * synthSr));
+                    // 5) Tight Dark Chest Room Space + Subtle Haas Glue
+                    size_t tailPad = std::min<size_t>(total - s0, len + static_cast<size_t>(0.75 * synthSr));
                     std::vector<float> dryPaddedL(tailPad, 0.0f), dryPaddedR(tailPad, 0.0f);
+                    std::vector<float> roomSeedL(tailPad, 0.0f), roomSeedR(tailPad, 0.0f);
+                    size_t haasShift = std::max<size_t>(1, static_cast<size_t>(0.0032 * synthSr));
+                    float space = std::clamp(reg.params.knob4, 0.0f, 1.0f);
                     for (size_t i = 0; i < len; ++i) {
                         float env = cosineFadeEnv(i, len, edgeIn, edgeOut);
-                        dryPaddedL[i] = pitchMono[i] * env;
-                        dryPaddedR[i] = pitchMono[i] * env;
+                        float v = pitchMono[i] * env;
+                        dryPaddedL[i] = v;
+                        size_t rSrc = (i >= haasShift) ? (i - haasShift) : 0;
+                        float vDelay = (i >= haasShift) ? (pitchMono[rSrc] * cosineFadeEnv(rSrc, len, edgeIn, edgeOut)) : v;
+                        dryPaddedR[i] = v * (1.0f - 0.22f * space) + vDelay * (0.22f * space);
+                        roomSeedL[i] = dryPaddedL[i];
+                        roomSeedR[i] = dryPaddedR[i];
                     }
+                    Biquad rmHpL, rmHpR, rmLpL, rmLpR;
+                    rmHpL.setHighPass(synthSr, 115.0); rmHpR.setHighPass(synthSr, 115.0);
+                    rmLpL.setLowPass(synthSr, 2100.0); rmLpR.setLowPass(synthSr, 2100.0);
+                    rmHpL.processBlock(roomSeedL); rmHpR.processBlock(roomSeedR);
+                    rmLpL.processBlock(roomSeedL); rmLpR.processBlock(roomSeedR);
                     std::vector<float> revL, revR;
-                    renderDiffusedReverb(dryPaddedL, dryPaddedR, revL, revR, synthSr, 0.48f, 0.36f);
-                    float spAmt = reg.params.knob4 * 0.58f;
+                    renderDiffusedReverb(roomSeedL, roomSeedR, revL, revR, synthSr, 0.22f + space * 0.26f, 0.24f);
+                    float spAmt = space * 0.48f;
+                    float deepOutGain = rLevel * 0.96f;
                     for (size_t i = 0; i < tailPad; ++i) {
-                        dstLaneL[kDeepVox][s0 + i] += (dryPaddedL[i] + revL[i] * spAmt) * rLevel;
-                        dstLaneR[kDeepVox][s0 + i] += (dryPaddedR[i] + revR[i] * spAmt) * rLevel;
+                        dstLaneL[kDeepVox][s0 + i] += (dryPaddedL[i] + revL[i] * spAmt) * deepOutGain;
+                        dstLaneR[kDeepVox][s0 + i] += (dryPaddedR[i] + revR[i] * spAmt) * deepOutGain;
                     }
                     break;
                 }

@@ -779,11 +779,40 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < pkLA.size() && i < pkLB.size(); ++i) tsDiffSum += std::abs(pkLA[i] - pkLB[i]);
         if (tsDiffSum < 0.05f) return 107;
 
-        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f\n",
+        // DeepVox (-12st Octave Sub-Chest + Formant Throat) DSP check
+        eng2.clearAll();
+        std::vector<float> dvInL(44100 * 2, 0.0f), dvInR(44100 * 2, 0.0f);
+        for (size_t i = 0; i < dvInL.size(); ++i) {
+            double t = static_cast<double>(i) / 44100.0;
+            float s = static_cast<float>(0.32 * (std::sin(2.0 * kPi * 220.0 * t) + 0.55 * std::sin(2.0 * kPi * 440.0 * t) + 0.30 * std::sin(2.0 * kPi * 880.0 * t)));
+            dvInL[i] = dvInR[i] = s;
+        }
+        eng2.loadStereoBuffer(dvInL.data(), dvInR.data(), dvInL.size(), 44100.0);
+        int dvId = eng2.addRegion(kDeepVox, 0.20, 1.40);
+        eng2.setRegionKillDry(dvId, true, true);
+        eng2.setExportMode(2); // WET SUM
+        std::vector<float> dvBrightPksL, dvBrightPksR, dvDarkPksL, dvDarkPksR;
+        EffectParams dpB = makeDefaultParams(kDeepVox); dpB.knob2 = 0.0f;
+        eng2.updateRegionParams(dvId, kDeepVox, dpB);
+        eng2.renderAllLanes();
+        eng2.getStereoWetLanePeaks(kDeepVox, 0.35, 1.25, 32, dvBrightPksL, dvBrightPksR);
+        EffectParams dpD = makeDefaultParams(kDeepVox); dpD.knob2 = 0.90f;
+        eng2.updateRegionParams(dvId, kDeepVox, dpD);
+        eng2.renderAllLanes();
+        eng2.getStereoWetLanePeaks(kDeepVox, 0.35, 1.25, 32, dvDarkPksL, dvDarkPksR);
+        float dvMean = 0.0f, dvDiff = 0.0f;
+        for (size_t i = 0; i < dvDarkPksL.size(); ++i) {
+            dvMean += dvDarkPksL[i];
+            dvDiff += std::abs(dvBrightPksL[i] - dvDarkPksL[i]);
+        }
+        dvMean /= static_cast<float>(std::max<size_t>(1, dvDarkPksL.size()));
+        if (dvMean < 0.15f || dvDiff < 0.05f) return 108;
+
+        std::printf("AsyncRender=gen%llu TailSec=%.2f/%.2f BypassRamp=%.4f->%.5f FavWin=OK PhraseExport=OK MonoWidthDiff=%.5f GainMatch=%.3f->%.3f SplitWords=%zu Quant=%d(%.2fs) ScDuck=%.2f Phi=+%.2f/%.2f TapeCurveDiff=%.3f DeepVox=%.3f/%.3f\n",
                     static_cast<unsigned long long>(eng.getCompletedRenderGen()),
                     tailActive, tailMuted, midRampPeak, postRampPeak,
                     maxStereoDiff, rawDrivePk, matchedDrivePk, splitWordIds.size(),
-                    qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum);
+                    qCnt, preQStart, scLvlNow, posCorr, negCorr, tsDiffSum, dvMean, dvDiff);
     }
 
     // 8. Bypass (A/B) + WithSong dry pass + WetMix=0 automation check
